@@ -10,6 +10,7 @@
 
 import { supabase } from './supabase';
 import { safeJsonParse } from './jsonHelper';
+import { loadLocalByokKeys } from './localByokVault';
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -507,5 +508,27 @@ export function getTranscriptionSettingsFromProfile(profileSettings: Record<stri
         transcription_model: typeof s.transcription_model === 'string' && s.transcription_model ? s.transcription_model : 'native',
         deepgram_api_key: typeof s.deepgram_api_key === 'string' ? s.deepgram_api_key : '',
     };
+}
+
+/**
+ * Hydrates transcription & Think BYOK settings by merging non-secret profile preferences
+ * with decrypted local AES-256-GCM keys stored via `localByokVault`.
+ */
+export async function getHydratedTranscriptionSettings(
+    userId: string | undefined | null,
+    profileSettings: Record<string, any> | null | undefined
+): Promise<TranscriptionSettings> {
+    const base = getTranscriptionSettingsFromProfile(profileSettings);
+    if (!userId) return base;
+    try {
+        const localKeys = await loadLocalByokKeys(userId);
+        return {
+            ...base,
+            custom_api_key: localKeys.customApiKey || base.custom_api_key,
+            deepgram_api_key: localKeys.deepgramApiKey || base.deepgram_api_key,
+        };
+    } catch {
+        return base;
+    }
 }
 

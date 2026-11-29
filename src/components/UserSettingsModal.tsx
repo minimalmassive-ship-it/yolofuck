@@ -25,6 +25,7 @@ import { supabase, supabaseAuth } from '../lib/supabase';
 import { safeJsonParse } from '../lib/jsonHelper';
 import { loadLocalByokKeys, saveLocalByokKeys, purgeLocalByokKeys } from '../lib/localByokVault';
 import { getAllLocalJournalRecordings, deleteLocalJournalRecording } from '../lib/journalLocalStorage';
+import { purgeUserCloudStorageMedia } from '../lib/memcutMediaPurge';
 import {
     VIDEO_RESOLUTION_OPTIONS,
     AUDIO_BITRATE_OPTIONS,
@@ -320,6 +321,8 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({ onClose })
         setIsDeletingData(true);
         setUserStatusMsg(null);
         try {
+            await purgeUserCloudStorageMedia(user.id);
+
             const { error: storiesErr } = await supabase.from('shared_stories').delete().eq('user_id', user.id);
             if (storiesErr) throw storiesErr;
 
