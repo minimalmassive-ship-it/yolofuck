@@ -563,13 +563,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             const cleanEmail = email.trim().toLowerCase();
             const res = await supabaseAuth.auth.signInWithPassword({ email: cleanEmail, password });
 
-            // Dual authentication: also sign in to Memcut data DB if same credentials are registered
-            if (!res.error) {
-                try {
-                    await supabase.auth.signInWithPassword({ email: cleanEmail, password });
-                } catch {}
-            }
-
             if (res.error) return { error: res.error };
             return { error: null };
         } catch (err: any) {
@@ -710,6 +703,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             localStorage.removeItem('memcut_local_owner_id');
             localStorage.removeItem('yolofuck_local_owner_id');
             localStorage.removeItem('plasticin_sso_user');
+            localStorage.removeItem('plasticin_oidc_access_token');
+            localStorage.removeItem('plasticin-auth-token');
+            localStorage.removeItem('memcut-auth-token');
+            localStorage.removeItem('yolofuck-auth-token');
             sessionStorage.clear();
         } catch {}
         setUser(null);

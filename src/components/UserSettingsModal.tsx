@@ -56,8 +56,6 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({ onClose })
     // ── Tab 1: User State ───────────────────────────────────────────────────
     const currentUsername = profile?.username || user?.user_metadata?.username || '';
     const [username, setUsername] = useState(currentUsername);
-    const [newPassword, setNewPassword] = useState('');
-    const [confirmPassword, setConfirmPassword] = useState('');
     const [userLoading, setUserLoading] = useState(false);
     const [userStatusMsg, setUserStatusMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
     const [isExportingData, setIsExportingData] = useState(false);
@@ -204,33 +202,6 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({ onClose })
             setUserStatusMsg({ type: 'success', text: 'Username updated across all services.' });
         } catch (err: any) {
             setUserStatusMsg({ type: 'error', text: err?.message || 'Failed to update username.' });
-        } finally {
-            setUserLoading(false);
-        }
-    };
-
-    const handleSavePassword = async (e: React.FormEvent) => {
-        e.preventDefault();
-        if (!newPassword || newPassword.length < 6) {
-            setUserStatusMsg({ type: 'error', text: 'Password must be at least 6 characters.' });
-            return;
-        }
-        if (newPassword !== confirmPassword) {
-            setUserStatusMsg({ type: 'error', text: 'Passwords do not match.' });
-            return;
-        }
-
-        setUserLoading(true);
-        setUserStatusMsg(null);
-        try {
-            // Update password globally on Central Auth DB
-            const { error } = await supabaseAuth.auth.updateUser({ password: newPassword });
-            if (error) throw error;
-            setNewPassword('');
-            setConfirmPassword('');
-            setUserStatusMsg({ type: 'success', text: 'Password updated globally across all services.' });
-        } catch (err: any) {
-            setUserStatusMsg({ type: 'error', text: err?.message || 'Failed to update password.' });
         } finally {
             setUserLoading(false);
         }
@@ -567,35 +538,22 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({ onClose })
                                 </div>
                             </form>
 
-                            {/* Password section */}
-                            <form className="yolofuck-settings-clean-card" onSubmit={handleSavePassword}>
-                                <label className="yolofuck-settings-label">Change Password</label>
-                                <div className="yolofuck-inputs-stack">
-                                    <input
-                                        type="password"
-                                        className="yolofuck-settings-text-input"
-                                        value={newPassword}
-                                        onChange={(e) => setNewPassword(e.target.value)}
-                                        placeholder="New password (min. 6 characters)"
-                                        disabled={userLoading}
-                                    />
-                                    <input
-                                        type="password"
-                                        className="yolofuck-settings-text-input"
-                                        value={confirmPassword}
-                                        onChange={(e) => setConfirmPassword(e.target.value)}
-                                        placeholder="Confirm new password"
-                                        disabled={userLoading}
-                                    />
-                                    <button
-                                        type="submit"
-                                        className="yolofuck-neumorphic-btn full primary"
-                                        disabled={userLoading || !newPassword}
-                                    >
-                                        {userLoading ? <Loader2 size={15} className="spin" /> : 'Update Password'}
-                                    </button>
-                                </div>
-                            </form>
+                            {/* Security managed centrally */}
+                            <div className="yolofuck-settings-clean-card details">
+                                <label className="yolofuck-settings-label">Password &amp; Security</label>
+                                <p className="yolofuck-field-hint" style={{ margin: '0 0 10px 0' }}>
+                                    Password, 2FA, and active sessions are managed centrally in Plasticin ID.
+                                </p>
+                                <a
+                                    href="https://plasticin.com"
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="yolofuck-neumorphic-btn primary"
+                                    style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', textDecoration: 'none' }}
+                                >
+                                    Manage Security in Plasticin ID
+                                </a>
+                            </div>
 
                             {/* Account details */}
                             <div className="yolofuck-settings-clean-card details">

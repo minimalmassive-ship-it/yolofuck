@@ -25,7 +25,6 @@ export const LandingPage: React.FC<LandingPageProps> = ({ initialAuthMode }) => 
         authModalPrefill,
         openAuthModal,
         closeAuthModal,
-        signInWithGoogle,
     } = useAuth();
 
     // PWA Install Prompt State
@@ -308,10 +307,10 @@ export const LandingPage: React.FC<LandingPageProps> = ({ initialAuthMode }) => 
                                     <span>Sign in with Plasticin</span>
                                 </button>
 
-                                {/* Secondary Action: Continue with Google */}
+                                {/* Secondary Action: Continue with Google via Plasticin ID */}
                                 <button
                                     type="button"
-                                    onClick={() => signInWithGoogle()}
+                                    onClick={() => initiatePlasticinSso({ mode: 'signin' })}
                                     className="memcut-hero-btn-sso memcut-hero-btn-google"
                                 >
                                     <svg className="memcut-hero-btn-icon" viewBox="0 0 24 24">
