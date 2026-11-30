@@ -101,15 +101,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         try {
             const cached = localStorage.getItem('memcut_organizations');
             const savedId = localStorage.getItem('memcut_active_org_id');
-            if (savedId === 'personal') return null;
             if (cached) {
                 const parsed = JSON.parse(cached) as OrganizationItem[];
                 if (Array.isArray(parsed) && parsed.length > 0) {
-                    if (savedId) {
+                    if (savedId && savedId !== 'personal') {
                         const match = parsed.find((o) => isSameOrgEntity(o.id, savedId));
                         if (match) return match;
                     }
-                    return parsed.find((o) => o.id === PrimaryPlasticinOrgId) || parsed[0];
+                    return (
+                        parsed.find((o) => o.isPersonal || o.is_personal || String(o.id).startsWith('org_user_')) ||
+                        parsed[0]
+                    );
                 }
             }
         } catch {}
@@ -181,15 +183,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             } catch {}
             setActiveOrganizationState((prev) => {
                 const savedId = localStorage.getItem('memcut_active_org_id');
-                if (savedId === 'personal') return null;
                 if (prev) {
-                    return list.find((o) => isSameOrgEntity(o.id, prev.id)) || prev;
+                    const existing = list.find((o) => isSameOrgEntity(o.id, prev.id));
+                    if (existing) return existing;
                 }
-                if (savedId) {
+                if (savedId && savedId !== 'personal') {
                     const matched = list.find((o) => isSameOrgEntity(o.id, savedId));
                     if (matched) return matched;
                 }
-                return list.find((o) => o.id === PrimaryPlasticinOrgId) || list[0] || null;
+                return (
+                    list.find((o) => o.isPersonal || o.is_personal || String(o.id).startsWith('org_user_')) ||
+                    list[0] ||
+                    null
+                );
             });
         } catch (err) {
             if (!isAbortError(err)) {

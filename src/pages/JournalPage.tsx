@@ -111,7 +111,10 @@ export const JournalPage: React.FC = () => {
             if (teams.length > 0) {
                 const savedId = typeof window !== 'undefined' ? localStorage.getItem('memcut_active_workspace_id') : null;
                 const savedName = typeof window !== 'undefined' ? localStorage.getItem('memcut_active_workspace_name') : null;
-                const matched = teams.find((w) => w.id === savedId || w.name === savedName) || teams[0];
+                const matched =
+                    teams.find((w) => w.id === savedId || w.name === savedName) ||
+                    teams.find((w) => !w.isManagement) ||
+                    teams[0];
                 setActiveWorkspace(matched);
                 try {
                     localStorage.setItem('memcut_active_workspace_id', matched.id);
@@ -273,6 +276,7 @@ export const JournalPage: React.FC = () => {
                     {/* Desktop Org / Workspace Breadcrumbs — inline after wordmark */}
                     <div
                         className="yolofuck-crumbs-wrap"
+                        onPointerDown={(e) => e.stopPropagation()}
                         onClick={(e) => e.stopPropagation()}
                     >
                         {/* Organization Dropdown */}
@@ -627,6 +631,7 @@ export const JournalPage: React.FC = () => {
             {/* Mobile Row 2: Organization / Workspace 50/50 Split */}
             <div 
                 className={`yolofuck-mobile-row2 ${isPlayerActive ? 'hidden-player-active' : ''}`}
+                onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => e.stopPropagation()}
             >
                 {/* Left: Organization Dropdown */}
