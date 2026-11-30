@@ -5,8 +5,6 @@
  * Strictly NO purple/pink colors.
  */
 
-import { supabaseAuth } from './supabase';
-
 export interface PlasticinSsoInitOptions {
     email?: string;
     mode?: 'signin' | 'signup';
@@ -21,6 +19,8 @@ export interface PlasticinUserClaims {
     name?: string;
     preferred_username?: string;
     picture?: string;
+    avatar_url?: string;
+    system_role?: string | null;
 }
 
 export interface PlasticinTokenResponse {
@@ -29,13 +29,187 @@ export interface PlasticinTokenResponse {
     expires_in: number;
     id_token: string;
     refresh_token?: string;
-    supabase_access_token?: string;
-    supabase_refresh_token?: string;
     scope: string;
 }
 
 const PLASTICIN_BASE_URL = 'https://plasticin.com';
 const CLIENT_ID = 'memcut-web';
+
+function readStoredValue(key: string): string | null {
+    if (typeof window === 'undefined') return null;
+    try {
+        return sessionStorage.getItem(key) || localStorage.getItem(key);
+    } catch {
+        return null;
+    }
+}
+
+function writeStoredValue(key: string, value: string): void {
+    if (typeof window === 'undefined') return;
+    try {
+        sessionStorage.setItem(key, value);
+    } catch {}
+    try {
+        localStorage.setItem(key, value);
+    } catch {}
+}
+
+export function clearPlasticinOidcSession(): void {
+    if (typeof window === 'undefined') return;
+    const keys = [
+        'plasticin_oidc_access_token',
+        'plasticin_oidc_refresh_token',
+        'plasticin_sso_user',
+        'memcut_local_owner_id',
+        'yolofuck_local_owner_id',
+        'plasticin-auth-token',
+        'memcut-auth-token',
+        'yolofuck-auth-token',
+    ];
+    for (const k of keys) {
+        try { sessionStorage.removeItem(k); } catch {}
+        try { localStorage.removeItem(k); } catch {}
+    }
+    try {
+        window.dispatchEvent(new Event('plasticin_oidc_session_changed'));
+    } catch {}
+}
+
+function parseJwtHeaderAlg(jwt: string): string | null {
+    const parts = jwt.split('.');
+    if (parts.length !== 3) return null;
+    try {
+        let base64 = parts[0].replace(/-/g, '+').replace(/_/g, '/');
+        while (base64.length % 4) base64 += '=';
+        const header = JSON.parse(atob(base64)) as { alg?: string };
+        return typeof header?.alg === 'string' ? header.alg : null;
+    } catch {
+        return null;
+    }
+}
+
+function isTokenUsableForThirdPartyAuth(token: string | null, leewaySeconds = 60): token is string {
+    if (!token || typeof token !== 'string') return false;
+    const trimmed = token.trim();
+    if (parseJwtHeaderAlg(trimmed) !== 'ES256') return false;
+    try {
+        const claims = parseJwtPayload<{ exp?: number; sub?: string }>(trimmed);
+        return (
+            typeof claims?.sub === 'string' &&
+            typeof claims?.exp === 'number' &&
+            claims.exp > Math.floor(Date.now() / 1000) + leewaySeconds
+        );
+    } catch {
+        return false;
+    }
+}
+
+let inFlightTokenRefresh: Promise<string | null> | null = null;
+
+/**
+ * Returns a valid, unexpired ES256 Plasticin OIDC access token for Supabase Third-Party Auth & API calls.
+ * Automatically refreshes using the stored refresh_token when near expiry or upgrading from legacy HS256.
+ */
+export async function getValidPlasticinOidcToken(): Promise<string | null> {
+    if (typeof window === 'undefined') return null;
+
+    const currentToken = readStoredValue('plasticin_oidc_access_token');
+    if (isTokenUsableForThirdPartyAuth(currentToken, 60)) {
+        return currentToken.trim();
+    }
+
+    const refreshToken = readStoredValue('plasticin_oidc_refresh_token');
+    if (!refreshToken || !refreshToken.trim()) {
+        return null;
+    }
+
+    if (inFlightTokenRefresh) {
+        return inFlightTokenRefresh;
+    }
+
+    inFlightTokenRefresh = (async (): Promise<string | null> => {
+        try {
+            const response = await fetch(`${PLASTICIN_BASE_URL}/api/oauth/token`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    grant_type: 'refresh_token',
+                    client_id: CLIENT_ID,
+                    refresh_token: refreshToken.trim(),
+                }),
+            });
+
+            if (!response.ok) {
+                if (response.status === 400 || response.status === 401) {
+                    clearPlasticinOidcSession();
+                }
+                return null;
+            }
+
+            const data = (await response.json()) as Partial<PlasticinTokenResponse>;
+            if (typeof data.access_token === 'string' && data.access_token.trim()) {
+                writeStoredValue('plasticin_oidc_access_token', data.access_token.trim());
+            }
+            if (typeof data.refresh_token === 'string' && data.refresh_token.trim()) {
+                writeStoredValue('plasticin_oidc_refresh_token', data.refresh_token.trim());
+            }
+            if (typeof data.id_token === 'string' && data.id_token.trim()) {
+                try {
+                    const userClaims = parseJwtPayload<PlasticinUserClaims>(data.id_token.trim());
+                    if (userClaims?.sub) {
+                        localStorage.setItem('plasticin_sso_user', JSON.stringify(userClaims));
+                    }
+                } catch {}
+            }
+            return isTokenUsableForThirdPartyAuth(data.access_token ?? null, 10)
+                ? (data.access_token as string).trim()
+                : null;
+        } catch {
+            return null;
+        }
+    })().finally(() => {
+        inFlightTokenRefresh = null;
+    });
+
+    return inFlightTokenRefresh;
+}
+
+export async function fetchPlasticinUserInfo(explicitToken?: string | null): Promise<PlasticinUserClaims | null> {
+    const token = explicitToken || (await getValidPlasticinOidcToken());
+    if (!token) return null;
+    try {
+        const res = await fetch(`${PLASTICIN_BASE_URL}/api/oauth/userinfo`, {
+            headers: { Authorization: `Bearer ${token}` },
+            credentials: 'omit',
+            cache: 'no-store',
+        });
+        if (!res.ok) return null;
+        const info = (await res.json()) as Partial<PlasticinUserClaims>;
+        if (!info?.sub || !info?.email) return null;
+        return info as PlasticinUserClaims;
+    } catch {
+        return null;
+    }
+}
+
+export async function revokePlasticinOidcSession(): Promise<void> {
+    const refreshToken = readStoredValue('plasticin_oidc_refresh_token');
+    const accessToken = readStoredValue('plasticin_oidc_access_token');
+    const tokenToRevoke = refreshToken || accessToken;
+    if (tokenToRevoke) {
+        try {
+            await fetch(`${PLASTICIN_BASE_URL}/api/oauth/revoke`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    client_id: CLIENT_ID,
+                    token: tokenToRevoke,
+                }),
+            });
+        } catch {}
+    }
+    clearPlasticinOidcSession();
+}
 
 // Generate cryptographically secure random string
 function generateRandomString(length: number): string {
@@ -257,73 +431,19 @@ export async function handlePlasticinCallback(): Promise<{
         const tokens: PlasticinTokenResponse = await response.json();
         const user = parseJwtPayload<PlasticinUserClaims>(tokens.id_token);
 
+        if (tokens.access_token) {
+            writeStoredValue('plasticin_oidc_access_token', tokens.access_token);
+        }
+        if (tokens.refresh_token) {
+            writeStoredValue('plasticin_oidc_refresh_token', tokens.refresh_token);
+        }
         try {
-            if (tokens.access_token) {
-                sessionStorage.setItem('plasticin_oidc_access_token', tokens.access_token);
-                localStorage.setItem('plasticin_oidc_access_token', tokens.access_token);
-            }
             if (user) {
                 localStorage.setItem('plasticin_sso_user', JSON.stringify(user));
             }
         } catch {}
 
-        // 1. Establish official Central Supabase session via server-side OIDC session bridge
-        let sessionHydrated = false;
-        try {
-            const bridgeRes = await fetch(`${PLASTICIN_BASE_URL}/api/oauth/session-bridge`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    ...(tokens.access_token ? { Authorization: `Bearer ${tokens.access_token}` } : {}),
-                },
-                body: JSON.stringify({
-                    idToken: tokens.id_token,
-                    accessToken: tokens.access_token,
-                    refreshToken: tokens.supabase_refresh_token || tokens.refresh_token,
-                }),
-            });
-
-            if (bridgeRes.ok) {
-                const bridgeData = await bridgeRes.json();
-                if (bridgeData?.token_hash) {
-                    await supabaseAuth.auth.verifyOtp({
-                        token_hash: bridgeData.token_hash,
-                        type: 'magiclink',
-                    });
-                    sessionHydrated = true;
-                } else if (bridgeData?.access_token || tokens.supabase_access_token) {
-                    const sbAccess = bridgeData?.access_token || tokens.supabase_access_token || '';
-                    const sbRefresh = bridgeData?.refresh_token || tokens.supabase_refresh_token || tokens.refresh_token || '';
-                    if (sbAccess && !sbAccess.startsWith('eyJhbGciOiJFUzI1NiI')) {
-                        try {
-                            await supabaseAuth.auth.setSession({
-                                access_token: sbAccess,
-                                refresh_token: sbRefresh,
-                            });
-                            sessionHydrated = true;
-                        } catch (setErr) {
-                            console.warn('[PlasticinSSO] Supabase local session hydration notice:', setErr);
-                        }
-                    }
-                }
-            }
-        } catch (bridgeErr) {
-            console.warn('[PlasticinSSO] Session bridge notice (continuing with verified OIDC claims):', bridgeErr);
-        }
-
-        // Direct fallback: if bridge did not hydrate but tokens contained supabase_access_token
-        if (!sessionHydrated && tokens.supabase_access_token && !tokens.supabase_access_token.startsWith('eyJhbGciOiJFUzI1NiI')) {
-            try {
-                await supabaseAuth.auth.setSession({
-                    access_token: tokens.supabase_access_token,
-                    refresh_token: tokens.supabase_refresh_token || tokens.refresh_token || '',
-                });
-            } catch (directErr) {
-                console.warn('[PlasticinSSO] Direct session hydration notice:', directErr);
-            }
-        }
-
-        // 2. Save non-sensitive recognized account hint for UI convenience
+        // Save non-sensitive recognized account hint for UI convenience
         const cleanUser = user.preferred_username || user.email.split('@')[0];
         const accountData = {
             username: cleanUser.startsWith('@') ? cleanUser : `@${cleanUser}`,
@@ -336,6 +456,7 @@ export async function handlePlasticinCallback(): Promise<{
         try {
             localStorage.setItem('plasticin_last_account', JSON.stringify(accountData));
             localStorage.setItem('memcut_local_owner_id', user.sub);
+            window.dispatchEvent(new Event('plasticin_oidc_session_changed'));
         } catch {}
 
         const result = { tokens, user };

@@ -7,7 +7,12 @@
 
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import type { User } from '@supabase/supabase-js';
-import { supabase, supabaseAuth } from '../lib/supabase';
+import { supabase } from '../lib/supabase';
+import {
+    fetchPlasticinUserInfo,
+    getValidPlasticinOidcToken,
+    revokePlasticinOidcSession,
+} from '../lib/plasticinSso';
 import {
     PlatformPlasticinOrgId,
     PrimaryPlasticinOrgId,
@@ -60,12 +65,6 @@ interface AuthContextType {
     dismissWelcome: () => void;
     showPasswordResetModal: boolean;
     closePasswordResetModal: () => void;
-    signInWithEmail: (email: string, password: string) => Promise<{ error: Error | null }>;
-    signUpWithEmail: (email: string, password: string, username?: string) => Promise<{ data: any; error: Error | null }>;
-    signInWithGoogle: () => Promise<{ error: Error | null }>;
-    sendOtpEmail: (email: string) => Promise<{ error: Error | null }>;
-    verifyOtp: (email: string, token: string) => Promise<{ session: any; error: Error | null }>;
-    resetPasswordForEmail: (email: string) => Promise<{ data?: any; error: Error | null }>;
     signOut: () => Promise<void>;
     refreshProfile: () => Promise<void>;
     organizations: OrganizationItem[];
@@ -259,43 +258,26 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const fetchProfile = useCallback(async (userId: string): Promise<Profile | null> => {
         try {
-            // 1. Query IAM system role deterministically by immutable userId
             let resolvedRole: 'user' | 'admin' = 'user';
-            try {
-                const { data: sysRole } = await supabaseAuth
-                    .from('plasticin_system_roles')
-                    .select('system_role')
-                    .eq('user_id', userId)
-                    .maybeSingle();
-                if (sysRole?.system_role) {
+            const userInfo = await fetchPlasticinUserInfo();
+
+            if (userInfo && userInfo.sub === userId) {
+                if (userInfo.system_role) {
                     resolvedRole = 'admin';
                 }
-            } catch {}
-
-            // 2. Central plasticin_users table in Master DB
-            const { data: plstData } = await supabaseAuth
-                .from('plasticin_users')
-                .select('*')
-                .eq('id', userId)
-                .maybeSingle();
-
-            if (plstData) {
-                const cleanUser = (plstData.username || '').replace(/^@+/, '') || 'user';
+                const cleanUser = (userInfo.preferred_username || userInfo.email.split('@')[0] || 'user').replace(/^@+/, '');
+                const avatar = userInfo.picture || userInfo.avatar_url || 'https://plasticin.com/default-avatar.png';
                 return {
-                    id: plstData.id,
-                    username: plstData.username?.startsWith('@') ? plstData.username : `@${cleanUser}`,
-                    display_name: plstData.display_name || cleanUser,
-                    full_name: plstData.display_name || cleanUser,
-                    avatar_url: plstData.avatar_url,
+                    id: userInfo.sub,
+                    username: `@${cleanUser}`,
+                    display_name: userInfo.name || cleanUser,
+                    full_name: userInfo.name || cleanUser,
+                    avatar_url: avatar,
                     role: resolvedRole,
-                    created_at: plstData.created_at,
-                    updated_at: plstData.updated_at,
                 };
             }
 
-            // Central Plasticin Auth DB uses plasticin_users (no profiles table); fall through to Memcut DB profiles
-
-            // 4. Fallback to local Memcut DB profiles table
+            // Fallback to Memcut DB profiles table (authenticated via Third-Party OIDC RLS)
             const { data: localProfile } = await supabase
                 .from('profiles')
                 .select('*')
@@ -303,7 +285,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 .maybeSingle();
 
             if (localProfile) {
-                return { ...(localProfile as Profile), role: resolvedRole === 'admin' ? 'admin' : (localProfile.role || 'user') };
+                return { ...(localProfile as Profile), role: localProfile.role || 'user' };
             }
 
             return null;
@@ -323,33 +305,40 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     useEffect(() => {
         let isActive = true;
 
-        const handleAuthChange = async (_event: string, session: any) => {
-            if (!isActive) return;
+        const hydrateOidcSession = async () => {
+            if (!isActive || typeof window === 'undefined') return;
 
-            let currentUser = session?.user ?? null;
-            if (!currentUser && typeof window !== 'undefined') {
-                const ssoToken = sessionStorage.getItem('plasticin_oidc_access_token') || localStorage.getItem('plasticin_oidc_access_token');
-                const rawUser = localStorage.getItem('plasticin_sso_user');
-                if (ssoToken && rawUser) {
+            let currentUser: User | null = null;
+            const oidcToken = await getValidPlasticinOidcToken();
+            if (oidcToken) {
+                const info = await fetchPlasticinUserInfo(oidcToken);
+                const cachedRaw = localStorage.getItem('plasticin_sso_user');
+                let cachedClaims: Record<string, any> | null = null;
+                if (cachedRaw) {
                     try {
-                        const parsed = JSON.parse(rawUser);
-                        if (parsed?.sub && parsed?.email) {
-                            currentUser = {
-                                id: parsed.sub,
-                                email: parsed.email,
-                                app_metadata: { provider: 'plasticin' },
-                                user_metadata: {
-                                    user_name: parsed.preferred_username || parsed.name || parsed.email.split('@')[0],
-                                    full_name: parsed.name || parsed.preferred_username || parsed.email.split('@')[0],
-                                    avatar_url: parsed.picture || parsed.avatar_url || parsed.avatarUrl || 'https://plasticin.com/default-avatar.png',
-                                },
-                                aud: 'authenticated',
-                                created_at: new Date().toISOString(),
-                            } as any;
-                        }
+                        cachedClaims = JSON.parse(cachedRaw);
                     } catch {}
                 }
+                const claims = info || cachedClaims;
+                if (claims?.sub && claims?.email) {
+                    const preferredUser = claims.preferred_username || claims.name || claims.email.split('@')[0];
+                    currentUser = {
+                        id: claims.sub,
+                        email: claims.email,
+                        app_metadata: { provider: 'plasticin' },
+                        user_metadata: {
+                            user_name: preferredUser,
+                            username: preferredUser,
+                            full_name: claims.name || preferredUser,
+                            avatar_url: claims.picture || claims.avatar_url || 'https://plasticin.com/default-avatar.png',
+                        },
+                        aud: 'authenticated',
+                        created_at: new Date().toISOString(),
+                    } as unknown as User;
+                }
             }
+
+            if (!isActive) return;
 
             if (currentUser) {
                 setUser(currentUser);
@@ -369,25 +358,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                         const avatarUrl =
                             currentUser.user_metadata?.avatar_url ||
                             currentUser.user_metadata?.picture ||
-                            currentUser.user_metadata?.avatarUrl ||
                             'https://plasticin.com/default-avatar.png';
-
-                        // Sync to Central plasticin_users only when an authenticated Plasticin Auth session matches currentUser.id
-                        try {
-                            const { data: authSessionData } = await supabaseAuth.auth.getSession();
-                            if (authSessionData?.session?.user?.id === currentUser.id) {
-                                await supabaseAuth.from('plasticin_users').upsert({
-                                    id: currentUser.id,
-                                    username: cleanHandle,
-                                    display_name: displayName,
-                                    email: currentUser.email || '',
-                                    avatar_url: avatarUrl,
-                                    origin_app: 'memcut.com',
-                                }, { onConflict: 'id' });
-                            }
-                        } catch (plstErr) {
-                            console.warn('[Auth] plasticin_users upsert notice:', plstErr);
-                        }
 
                         const profilePayload = {
                             id: currentUser.id,
@@ -401,31 +372,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
                         profileData = profilePayload as Profile;
 
-                        // Mirror to Memcut data DB only if an active session exists on this client
                         try {
-                            const { data: memcutSession } = await supabase.auth.getSession();
-                            if (memcutSession?.session?.user) {
+                            if (oidcToken) {
                                 await supabase.from('profiles').upsert(profilePayload);
                             }
                         } catch {}
                     } catch (pErr) {
                         console.warn('[Auth] Auto profile catch:', pErr);
                     }
-                } else if (profileData) {
-                    // Mirror profile to Memcut DB only if an active session exists
+                } else if (profileData && oidcToken) {
                     try {
-                        const { data: memcutSession } = await supabase.auth.getSession();
-                        if (memcutSession?.session?.user) {
-                            await supabase
-                                .from('profiles')
-                                .upsert({
-                                    id: currentUser.id,
-                                    username: profileData.username,
-                                    role: profileData.role || 'user',
-                                    avatar_url: profileData.avatar_url,
-                                    updated_at: new Date().toISOString()
-                                });
-                        }
+                        await supabase
+                            .from('profiles')
+                            .upsert({
+                                id: currentUser.id,
+                                username: profileData.username,
+                                role: profileData.role || 'user',
+                                avatar_url: profileData.avatar_url,
+                                updated_at: new Date().toISOString()
+                            });
                     } catch {}
                 }
 
@@ -433,57 +398,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                     setProfile(profileData);
                 }
 
-                // Live authoritative avatar refresh from id.plasticin.com OIDC userinfo
-                if (typeof window !== 'undefined') {
-                    const oidcToken =
-                        sessionStorage.getItem('plasticin_oidc_access_token') ||
-                        localStorage.getItem('plasticin_oidc_access_token');
-                    if (oidcToken) {
-                        fetch('https://plasticin.com/api/oauth/userinfo', {
-                            headers: { Authorization: `Bearer ${oidcToken}` },
-                            credentials: 'omit',
-                            cache: 'no-store',
-                        })
-                            .then((res) => (res.ok ? res.json() : null))
-                            .then((info) => {
-                                if (!isActive || !info) return;
-                                const freshPicture = typeof info.picture === 'string' && info.picture.trim() && !info.picture.startsWith('data:')
-                                    ? info.picture.trim()
-                                    : (typeof info.avatar_url === 'string' && info.avatar_url.trim() && !info.avatar_url.startsWith('data:')
-                                        ? info.avatar_url.trim()
-                                        : null);
-                                if (freshPicture) {
-                                    setProfile((prev) => (prev ? { ...prev, avatar_url: freshPicture } : prev));
-                                    setUser((prev) =>
-                                        prev
-                                            ? ({
-                                                  ...prev,
-                                                  user_metadata: {
-                                                      ...prev.user_metadata,
-                                                      avatar_url: freshPicture,
-                                                      picture: freshPicture,
-                                                  },
-                                              } as User)
-                                            : prev
-                                    );
-                                    try {
-                                        const cachedRaw = localStorage.getItem('plasticin_sso_user');
-                                        if (cachedRaw) {
-                                            const parsed = JSON.parse(cachedRaw);
-                                            parsed.picture = freshPicture;
-                                            parsed.avatar_url = freshPicture;
-                                            localStorage.setItem('plasticin_sso_user', JSON.stringify(parsed));
-                                        }
-                                    } catch {}
-                                }
-                            })
-                            .catch(() => {});
-                    }
-                }
-
                 refreshOrganizations();
 
-                // Bind local owner ID strictly to authenticated user.id
                 try {
                     localStorage.setItem('memcut_local_owner_id', currentUser.id);
                 } catch {}
@@ -495,17 +411,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             if (isActive) setLoading(false);
         };
 
-        supabaseAuth.auth.getSession().then(({ data: { session } }) => {
-            if (isActive) {
-                handleAuthChange('INITIAL', session ?? null);
-            }
-        });
+        hydrateOidcSession();
 
-        const { data: { subscription } } = supabaseAuth.auth.onAuthStateChange(handleAuthChange);
+        const onSessionChanged = () => {
+            if (isActive) {
+                hydrateOidcSession();
+            }
+        };
+        window.addEventListener('plasticin_oidc_session_changed', onSessionChanged);
 
         return () => {
             isActive = false;
-            subscription.unsubscribe();
+            window.removeEventListener('plasticin_oidc_session_changed', onSessionChanged);
         };
     }, [fetchProfile]);
 
@@ -558,155 +475,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return () => document.removeEventListener('visibilitychange', onVisibility);
     }, [user]);
 
-    const signInWithEmail = useCallback(async (email: string, password: string) => {
-        try {
-            const cleanEmail = email.trim().toLowerCase();
-            const res = await supabaseAuth.auth.signInWithPassword({ email: cleanEmail, password });
-
-            if (res.error) return { error: res.error };
-            return { error: null };
-        } catch (err: any) {
-            return { error: err };
-        }
-    }, []);
-
-    const signUpWithEmail = useCallback(async (email: string, password: string, username?: string) => {
-        try {
-            const cleanEmail = email.trim().toLowerCase();
-            const rawUser = username || cleanEmail.split('@')[0];
-            const cleanUser = rawUser.toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 15) || 'user';
-            const cleanHandle = `@${cleanUser}`;
-
-            const { data, error } = await supabaseAuth.auth.signUp({
-                email: cleanEmail,
-                password,
-                options: {
-                    emailRedirectTo: typeof window !== 'undefined' ? `${window.location.origin}/` : undefined,
-                    data: {
-                        user_name: cleanHandle,
-                        username: cleanHandle,
-                        full_name: cleanUser,
-                        profile_completed: true,
-                    }
-                }
-            });
-
-            if (error) return { data: null, error };
-
-            if (data.user && data.session) {
-                try {
-                    await supabaseAuth.from('plasticin_users').upsert({
-                        id: data.user.id,
-                        username: cleanHandle,
-                        display_name: cleanUser,
-                        email: cleanEmail,
-                        avatar_url: 'https://plasticin.com/default-avatar.png',
-                        origin_app: 'memcut.com',
-                    }, { onConflict: 'id' });
-                } catch {}
-
-                try {
-                    const { data: memcutSession } = await supabase.auth.getSession();
-                    if (memcutSession?.session?.user) {
-                        await supabase.from('profiles').upsert({
-                            id: data.user.id,
-                            username: cleanHandle,
-                            role: 'user',
-                            created_at: new Date().toISOString(),
-                        });
-                    }
-                } catch {}
-            }
-
-            return { data, error: null };
-        } catch (err: any) {
-            return { data: null, error: err };
-        }
-    }, []);
-
-    const signInWithGoogle = useCallback(async () => {
-        try {
-            const { error } = await supabaseAuth.auth.signInWithOAuth({
-                provider: 'google',
-                options: {
-                    redirectTo: `${window.location.origin}/`,
-                },
-            });
-            if (error) return { error };
-            return { error: null };
-        } catch (err: any) {
-            return { error: err };
-        }
-    }, []);
-
-    const sendOtpEmail = useCallback(async (targetEmail: string) => {
-        try {
-            const { error } = await supabaseAuth.auth.signInWithOtp({
-                email: targetEmail.trim().toLowerCase(),
-                options: {
-                    shouldCreateUser: true,
-                    emailRedirectTo: `${window.location.origin}/`,
-                },
-            });
-            if (error) return { error };
-            return { error: null };
-        } catch (err: any) {
-            return { error: err };
-        }
-    }, []);
-
-    const verifyOtp = useCallback(async (targetEmail: string, token: string) => {
-        const cleanEmail = targetEmail.trim().toLowerCase();
-        const cleanCode = token.trim().toUpperCase();
-        try {
-            let { data, error } = await supabaseAuth.auth.verifyOtp({
-                email: cleanEmail,
-                token: cleanCode,
-                type: 'email',
-            });
-            if (error) {
-                const signupRes = await supabaseAuth.auth.verifyOtp({
-                    email: cleanEmail,
-                    token: cleanCode,
-                    type: 'signup',
-                });
-                if (!signupRes.error) {
-                    data = signupRes.data;
-                    error = null;
-                }
-            }
-            if (error) return { session: null, error };
-            return { session: data?.session, error: null };
-        } catch (err: any) {
-            return { session: null, error: err };
-        }
-    }, []);
-
-    const resetPasswordForEmail = useCallback(async (email: string) => {
-        try {
-            const res = await supabaseAuth.auth.resetPasswordForEmail(email.trim().toLowerCase(), {
-                redirectTo: `${window.location.origin}/`,
-            });
-            return res;
-        } catch (err: any) {
-            return { data: null, error: err };
-        }
-    }, []);
-
     const signOut = useCallback(async () => {
         try {
-            await supabaseAuth.auth.signOut();
+            await revokePlasticinOidcSession();
         } catch (e) {
             console.error('[Auth] Error signing out:', e);
         }
         try {
-            localStorage.removeItem('memcut_local_owner_id');
-            localStorage.removeItem('yolofuck_local_owner_id');
-            localStorage.removeItem('plasticin_sso_user');
-            localStorage.removeItem('plasticin_oidc_access_token');
-            localStorage.removeItem('plasticin-auth-token');
-            localStorage.removeItem('memcut-auth-token');
-            localStorage.removeItem('yolofuck-auth-token');
             sessionStorage.clear();
         } catch {}
         setUser(null);
@@ -732,12 +507,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         dismissWelcome,
         showPasswordResetModal,
         closePasswordResetModal,
-        signInWithEmail,
-        signUpWithEmail,
-        signInWithGoogle,
-        sendOtpEmail,
-        verifyOtp,
-        resetPasswordForEmail,
         signOut,
         refreshProfile,
         organizations,
@@ -745,7 +514,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setActiveOrganization,
         updateOrganizationInState,
         refreshOrganizations,
-    }), [user, profile, loading, authModalOpen, authModalMode, authModalPrefill, openAuthModal, closeAuthModal, showWelcomeModal, dismissWelcome, showPasswordResetModal, closePasswordResetModal, signInWithEmail, signUpWithEmail, signInWithGoogle, sendOtpEmail, verifyOtp, resetPasswordForEmail, signOut, refreshProfile, organizations, activeOrganization, setActiveOrganization, updateOrganizationInState, refreshOrganizations]);
+    }), [user, profile, loading, authModalOpen, authModalMode, authModalPrefill, openAuthModal, closeAuthModal, showWelcomeModal, dismissWelcome, showPasswordResetModal, closePasswordResetModal, signOut, refreshProfile, organizations, activeOrganization, setActiveOrganization, updateOrganizationInState, refreshOrganizations]);
 
     return (
         <AuthContext.Provider value={value}>

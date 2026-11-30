@@ -21,7 +21,8 @@ import {
     Download, Trash2, ShieldAlert
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
-import { supabase, supabaseAuth } from '../lib/supabase';
+import { supabase } from '../lib/supabase';
+import { getValidPlasticinOidcToken } from '../lib/plasticinSso';
 import { safeJsonParse } from '../lib/jsonHelper';
 import { loadLocalByokKeys, saveLocalByokKeys, purgeLocalByokKeys } from '../lib/localByokVault';
 import { getAllLocalJournalRecordings, deleteLocalJournalRecording } from '../lib/journalLocalStorage';
@@ -173,33 +174,17 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({ onClose })
         setUserStatusMsg(null);
         try {
             const now = new Date().toISOString();
-            // Update username in Central Auth DB & Plasticin Master table
             const handle = trimmed.startsWith('@') ? trimmed : `@${trimmed}`;
-            let authErr: Error | null = null;
-            try {
-                const { data: authSess } = await supabaseAuth.auth.getSession();
-                if (authSess?.session?.user?.id === user.id) {
-                    const { error } = await supabaseAuth
-                        .from('plasticin_users')
-                        .update({ username: handle, updated_at: now })
-                        .eq('id', user.id);
-                    if (error) authErr = error;
-                }
-            } catch (e: any) { authErr = e; }
-
-            // Mirror username to dedicated Memcut DB
-            try {
-                const { data: dataSess } = await supabase.auth.getSession();
-                if (dataSess?.session?.user?.id === user.id) {
-                    await supabase
-                        .from('profiles')
-                        .upsert({ id: user.id, username: handle, updated_at: now });
-                }
-            } catch {}
-
-            if (authErr) throw authErr;
+            const token = await getValidPlasticinOidcToken();
+            if (!token) {
+                throw new Error('Your Plasticin session expired. Please sign in again.');
+            }
+            const { error } = await supabase
+                .from('profiles')
+                .upsert({ id: user.id, username: handle, updated_at: now });
+            if (error) throw error;
             await refreshProfile();
-            setUserStatusMsg({ type: 'success', text: 'Username updated across all services.' });
+            setUserStatusMsg({ type: 'success', text: 'Memcut display handle updated.' });
         } catch (err: any) {
             setUserStatusMsg({ type: 'error', text: err?.message || 'Failed to update username.' });
         } finally {

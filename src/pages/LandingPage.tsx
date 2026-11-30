@@ -9,9 +9,8 @@ import { Link } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { ObfuscatedEmail } from '../components/legal/ObfuscatedEmail';
 import { Video, Mic, Calendar, Download, Sparkles, ShieldCheck, Mail, ArrowRight, Loader2, CheckCircle2 } from 'lucide-react';
-import { supabaseAuth } from '../lib/supabase';
 import { PlasticinUniversalAuthScreen, DEFAULT_MEMCUT_BRANDING } from '../components/PlasticinUniversalAuthScreen';
-import { initiatePlasticinSso } from '../lib/plasticinSso';
+import { getValidPlasticinOidcToken, initiatePlasticinSso } from '../lib/plasticinSso';
 import './LandingPage.css';
 
 interface LandingPageProps {
@@ -72,31 +71,36 @@ export const LandingPage: React.FC<LandingPageProps> = ({ initialAuthMode }) => 
         };
     }, []);
 
-    // Detect existing ecosystem session from Plasticin Master Supabase or local storage
+    // Detect existing Plasticin OIDC session or last recognized account hint
     useEffect(() => {
-        supabaseAuth.auth.getSession().then(({ data }) => {
-            if (data?.session?.user) {
-                const u = data.session.user;
-                const meta = u.user_metadata || {};
-                const name = meta.user_name || meta.username || meta.full_name || (u.email ? `@${u.email.split('@')[0]}` : 'plasticin_user');
-                setActiveSession({
-                    username: name.startsWith('@') ? name : `@${name}`,
-                    email: u.email || '',
-                    displayName: meta.full_name || name.replace(/^@+/, ''),
-                    avatarUrl: meta.avatar_url || 'https://plasticin.com/default-avatar.png',
-                });
-            } else {
-                try {
-                    const raw = localStorage.getItem('plasticin_last_account');
-                    if (raw) {
-                        const parsed = JSON.parse(raw);
-                        if (parsed && parsed.email) {
-                            setIdentifier(parsed.email);
-                        }
+        let active = true;
+        getValidPlasticinOidcToken()
+            .then((token) => {
+                if (!active) return;
+                if (token) {
+                    const rawSso = localStorage.getItem('plasticin_sso_user');
+                    if (rawSso) {
+                        const parsed = JSON.parse(rawSso);
+                        const name = parsed.preferred_username || parsed.name || (parsed.email ? `@${parsed.email.split('@')[0]}` : 'plasticin_user');
+                        setActiveSession({
+                            username: name.startsWith('@') ? name : `@${name}`,
+                            email: parsed.email || '',
+                            displayName: parsed.name || name.replace(/^@+/, ''),
+                            avatarUrl: parsed.picture || parsed.avatar_url || 'https://plasticin.com/default-avatar.png',
+                        });
+                        return;
                     }
-                } catch {}
-            }
-        }).catch(() => {});
+                }
+                const raw = localStorage.getItem('plasticin_last_account');
+                if (raw) {
+                    const parsed = JSON.parse(raw);
+                    if (parsed && parsed.email) {
+                        setIdentifier(parsed.email);
+                    }
+                }
+            })
+            .catch(() => {});
+        return () => { active = false; };
     }, []);
 
     const handleHeroSubmit = (e: React.FormEvent) => {

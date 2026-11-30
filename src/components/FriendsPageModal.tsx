@@ -6,7 +6,7 @@
 import React, { useState, useEffect } from 'react';
 import { Users, Search, UserPlus, UserCheck, X, MessageCircle, Phone, Video } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
-import { supabase, supabaseAuth } from '../lib/supabase';
+import { supabase } from '../lib/supabase';
 import './FriendsPageModal.css';
 
 interface FriendItem {
@@ -48,33 +48,18 @@ export const FriendsPageModal: React.FC<FriendsPageModalProps> = ({ onClose }) =
 
         setSearching(true);
         try {
-            let { data, error } = await supabaseAuth
+            const { data, error } = await supabase
                 .from('profiles')
                 .select('id, username, updated_at')
                 .ilike('username', `%${q}%`)
                 .limit(10);
 
-            if (!data || data.length === 0) {
-                const { data: yoloData } = await supabase
-                    .from('profiles')
-                    .select('id, username, updated_at')
-                    .ilike('username', `%${q}%`)
-                    .limit(10);
-                if (yoloData) data = yoloData;
-            }
-
-            if (error && !data) throw error;
-            // Filter out current user
+            if (error) throw error;
             const filtered = (data || []).filter(p => p.id !== user?.id && p.username);
             setSearchResults(filtered);
         } catch (err) {
             console.warn('[Friends] search error:', err);
-            // Fallback mock search for demonstration if profiles search not indexed
-            if (q.length > 1) {
-                setSearchResults([
-                    { id: `mock_${q}`, username: q, updated_at: new Date().toISOString() }
-                ]);
-            }
+            setSearchResults([]);
         } finally {
             setSearching(false);
         }
