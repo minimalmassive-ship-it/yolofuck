@@ -149,12 +149,21 @@ export const PlasticinChatModal: React.FC<PlasticinChatModalProps> = ({
         return sanitizeSafeUrl(profile?.avatar_url || user?.user_metadata?.avatar_url, true) || undefined;
     }, [profile?.avatar_url, user?.user_metadata?.avatar_url]);
 
+    const isPersonalOrgEntry = (org?: { id?: string; isPersonal?: boolean; is_personal?: boolean } | null): boolean =>
+        Boolean(
+            !org?.id ||
+                org.isPersonal ||
+                org.is_personal ||
+                org.id === 'personal' ||
+                String(org.id).startsWith('org_user_')
+        );
+
     useEffect(() => {
-        if (activeOrganization?.id) {
+        if (activeOrganization?.id && !isPersonalOrgEntry(activeOrganization)) {
             const cId = resolveCanonicalPlasticinOrgId(activeOrganization.id);
             if (cId !== 'personal') setSelectedOrgId(cId);
         }
-    }, [activeOrganization?.id]);
+    }, [activeOrganization]);
 
     // Fetch all organizations & subscribe to ecosystem-org-sync
     useEffect(() => {
@@ -210,13 +219,13 @@ export const PlasticinChatModal: React.FC<PlasticinChatModalProps> = ({
     const allOrganizations = useMemo(() => {
         const map = new Map<string, OrganizationItem>();
         for (const org of authOrgs) {
-            if (!org?.id) continue;
+            if (!org?.id || isPersonalOrgEntry(org)) continue;
             const cId = resolveCanonicalPlasticinOrgId(org.id);
             if (cId === 'personal') continue;
             map.set(cId, { ...org, id: cId });
         }
         for (const org of remoteOrgs) {
-            if (!org?.id) continue;
+            if (!org?.id || isPersonalOrgEntry(org)) continue;
             const cId = resolveCanonicalPlasticinOrgId(org.id);
             if (cId === 'personal') continue;
             const prev = map.get(cId);

@@ -37,12 +37,21 @@ export const PublicSharedStoryPage: React.FC = () => {
 
             try {
                 setLoading(true);
-                // Look up in dedicated shared_stories table
-                let { data, error } = await supabase
-                    .from('shared_stories')
-                    .select('*')
-                    .eq('slug', slug)
-                    .maybeSingle();
+                // Look up via exact-slug RPC (prevents bulk enumeration of unlisted stories)
+                let data: any = null;
+                let error: any = null;
+                const rpcRes = await supabase.rpc('get_shared_story_by_slug', { p_slug: slug });
+                if (!rpcRes.error && Array.isArray(rpcRes.data) && rpcRes.data.length > 0) {
+                    data = rpcRes.data[0];
+                } else {
+                    const fallbackRes = await supabase
+                        .from('shared_stories')
+                        .select('*')
+                        .eq('slug', slug)
+                        .maybeSingle();
+                    data = fallbackRes.data;
+                    error = fallbackRes.error;
+                }
 
                 if (error || !data) {
                     if (isMounted) {

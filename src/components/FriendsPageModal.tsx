@@ -48,14 +48,12 @@ export const FriendsPageModal: React.FC<FriendsPageModalProps> = ({ onClose }) =
 
         setSearching(true);
         try {
-            const { data, error } = await supabase
-                .from('profiles')
-                .select('id, username, updated_at')
-                .ilike('username', `%${q}%`)
-                .limit(10);
+            const { data, error } = await supabase.rpc('search_memcut_public_profiles', { p_query: q });
 
             if (error) throw error;
-            const filtered = (data || []).filter(p => p.id !== user?.id && p.username);
+            const filtered = ((data || []) as Array<{ id: string; username: string | null }>).filter(
+                (p) => p.id !== user?.id && p.username
+            );
             setSearchResults(filtered);
         } catch (err) {
             console.warn('[Friends] search error:', err);

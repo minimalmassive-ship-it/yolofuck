@@ -33,7 +33,13 @@ export const OrganizationSettingsModal: React.FC<OrganizationSettingsModalProps>
     const canonicalOrgId = activeOrganization
         ? resolveCanonicalPlasticinOrgId(activeOrganization.id)
         : 'personal';
-    const isPersonal = !activeOrganization || canonicalOrgId === 'personal';
+    const isPersonal = Boolean(
+        !activeOrganization ||
+            activeOrganization.isPersonal ||
+            activeOrganization.is_personal ||
+            canonicalOrgId === 'personal' ||
+            String(activeOrganization.id).startsWith('org_user_')
+    );
     const isPlatformRoot = canonicalOrgId === PlatformPlasticinOrgId;
 
     const [activeTab, setActiveTab] = useState<'general' | 'members'>('general');

@@ -198,6 +198,7 @@ let cachedPlasticinClient: SupabaseClient | null = null;
 export function getPlasticinRealtimeClient(): SupabaseClient {
   if (!cachedPlasticinClient) {
     cachedPlasticinClient = createClient(PlasticinSupabaseUrl, PlasticinSupabaseAnonKey, {
+      accessToken: async () => (await getValidPlasticinOidcToken()) ?? '',
       auth: { persistSession: false, autoRefreshToken: false },
       realtime: { params: { eventsPerSecond: 15 } },
     });
@@ -374,7 +375,7 @@ export async function publishOrganizationUpdateToEcosystem(params: {
     const res = await fetch(PlasticinDirectorySyncUrl, {
       method: 'POST',
       headers,
-      credentials: 'include',
+      credentials: 'omit',
       cache: 'no-store',
       body: JSON.stringify({
         orgId: canonicalId,

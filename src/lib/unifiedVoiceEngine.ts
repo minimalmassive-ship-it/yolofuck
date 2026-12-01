@@ -1,5 +1,6 @@
 import { groqService } from './groq';
 import { deepgramService } from './deepgram';
+import { getValidPlasticinOidcToken } from './plasticinSso';
 import { supabase } from './supabase';
 import { audioDeviceManager } from './audioDeviceManager';
 import { MicrophonePermissionManager, type MicrophoneDiagnosticResult } from './microphonePermissionManager';
@@ -621,12 +622,16 @@ class UnifiedVoiceManager {
         if (!supabaseUrl || !anonKey) {
             throw new Error('Missing Supabase credentials for Deepgram token');
         }
+        const oidcToken = await getValidPlasticinOidcToken();
+        if (!oidcToken) {
+            throw new Error('Authentication required for Deepgram session token');
+        }
         const prodEndpointRes = await fetch(`${supabaseUrl}/functions/v1/get-deepgram-token`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
                 'apikey': anonKey,
-                'Authorization': `Bearer ${anonKey}`
+                'Authorization': `Bearer ${oidcToken}`
             }
         });
 

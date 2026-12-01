@@ -176,7 +176,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             const timer = setTimeout(() => ctrl.abort(), 3500);
             try {
                 const list = await fetchPlasticinOrganizations(ctrl.signal);
-            if (!mounted.current || list.length === 0) return;
+            if (!mounted.current) return;
+            if (list.length === 0) {
+                setOrganizations([]);
+                setActiveOrganizationState(null);
+                try { localStorage.removeItem('memcut_organizations'); } catch {}
+                return;
+            }
             setOrganizations(list);
             try {
                 localStorage.setItem('memcut_organizations', JSON.stringify(list));
@@ -268,7 +274,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             const userInfo = await fetchPlasticinUserInfo();
 
             if (userInfo && userInfo.sub === userId) {
-                if (userInfo.system_role) {
+                const allowedAdminRoles = new Set([
+                    'founder',
+                    'global_admin',
+                    'platform_admin',
+                    'platform_engineer',
+                    'superadmin',
+                    'admin',
+                ]);
+                if (typeof userInfo.system_role === 'string' && allowedAdminRoles.has(userInfo.system_role.toLowerCase())) {
                     resolvedRole = 'admin';
                 }
                 const cleanUser = (userInfo.preferred_username || userInfo.email.split('@')[0] || 'user').replace(/^@+/, '');
@@ -283,7 +297,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 };
             }
 
-            // Fallback to Memcut DB profiles table (authenticated via Third-Party OIDC RLS)
+            // Fallback to Memcut DB profiles table (never trust local profiles.role for admin privilege)
             const { data: localProfile } = await supabase
                 .from('profiles')
                 .select('*')
@@ -291,7 +305,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 .maybeSingle();
 
             if (localProfile) {
-                return { ...(localProfile as Profile), role: localProfile.role || 'user' };
+                return { ...(localProfile as Profile), role: 'user' };
             }
 
             return null;
@@ -441,18 +455,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             const now = Date.now();
             if (now - lastCheckedAt < 30_000) return;
             lastCheckedAt = now;
-            const oidcToken =
-                sessionStorage.getItem('plasticin_oidc_access_token') ||
-                localStorage.getItem('plasticin_oidc_access_token');
-            if (!oidcToken) return;
             try {
-                const res = await fetch('https://plasticin.com/api/oauth/userinfo', {
-                    headers: { Authorization: `Bearer ${oidcToken}` },
-                    credentials: 'omit',
-                    cache: 'no-store',
-                });
-                if (!res.ok) return;
-                const info = await res.json();
+                const info = await fetchPlasticinUserInfo();
+                if (!info) return;
                 const freshPicture = typeof info?.picture === 'string' && info.picture.trim() && !info.picture.startsWith('data:')
                     ? info.picture.trim()
                     : (typeof info?.avatar_url === 'string' && info.avatar_url.trim() && !info.avatar_url.startsWith('data:')
@@ -490,6 +495,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         try {
             sessionStorage.clear();
         } catch {}
+        setOrganizations([]);
+        setActiveOrganizationState(null);
         setUser(null);
         setProfile(null);
     }, []);

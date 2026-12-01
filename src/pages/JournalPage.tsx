@@ -229,11 +229,12 @@ export const JournalPage: React.FC = () => {
     // Close menus and search on click outside
     useEffect(() => {
         const handleOutside = (e: PointerEvent) => {
-            // Close org/workspace dropdowns
+            // Close org/workspace dropdowns and user avatar menu
             setIsOrgNavOpen(false);
             setIsWsNavOpen(false);
             setIsMobileOrgNavOpen(false);
             setIsMobileWsNavOpen(false);
+            setShowUserMenu(false);
 
             // Close desktop search if click is outside search wrap
             if (desktopSearchWrapRef.current && !desktopSearchWrapRef.current.contains(e.target as Node)) {
@@ -484,11 +485,20 @@ export const JournalPage: React.FC = () => {
 
                     {/* Avatar User Menu */}
                     {user && (
-                        <div className="yolofuck-top-user-wrap">
+                        <div
+                            className="yolofuck-top-user-wrap"
+                            onPointerDown={(e) => e.stopPropagation()}
+                        >
                             <button
                                 type="button"
                                 className={`yolofuck-top-avatar-btn ${showUserMenu ? 'active' : ''}`}
-                                onClick={() => setShowUserMenu(prev => !prev)}
+                                onClick={() => {
+                                    setIsOrgNavOpen(false);
+                                    setIsWsNavOpen(false);
+                                    setIsMobileOrgNavOpen(false);
+                                    setIsMobileWsNavOpen(false);
+                                    setShowUserMenu(prev => !prev);
+                                }}
                                 title={displayName}
                             >
                                 {avatarUrl ? (

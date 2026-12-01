@@ -112,24 +112,29 @@ export function getLocalDateISO(date?: Date): string {
     return `${year}-${month}-${day}`;
 }
 
-/** Generate a unique, author-bound deterministic slug for sharing daily stories */
-export function generateUniqueStorySlug(username: any, userId: any, date: any): string {
+function csprngHex(bytes = 12): string {
+    const arr = new Uint8Array(bytes);
+    if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+        crypto.getRandomValues(arr);
+    }
+    return Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** Generate a unique, unguessable slug for sharing daily stories */
+export function generateUniqueStorySlug(username: any, _userId: any, date: any): string {
     const rawUser = typeof username === 'string' ? username : (typeof username === 'number' ? String(username) : 'user');
     const cleanUser = rawUser
         .toLowerCase()
         .replace(/[^a-z0-9]/g, '')
         .slice(0, 16) || 'user';
-    const rawId = typeof userId === 'string' ? userId : '';
-    const userShort = rawId.replace(/-/g, '').slice(0, 6) || 'story';
     const cleanDate = typeof date === 'string' && date ? date : getLocalDateISO();
-    return `${cleanUser}-story-${cleanDate}-${userShort}`;
+    return `${cleanUser}-story-${cleanDate}-${csprngHex(10)}`;
 }
 
 /** Generate a unique filename for storage uploads */
 function generateStoragePath(userId: string, filename: string): string {
     const timestamp = Date.now();
-    const rand = Math.random().toString(36).slice(2, 8);
-    return `${userId}/${timestamp}_${rand}_${filename}`;
+    return `${userId}/${timestamp}_${csprngHex(8)}_${filename}`;
 }
 
 export function getTargetUserIds(userId?: string | null): string[] {
