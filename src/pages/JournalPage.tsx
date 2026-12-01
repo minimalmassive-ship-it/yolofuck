@@ -55,7 +55,16 @@ import './JournalPage.css';
 import '../styles/vizja-ui-system.css';
 
 export const JournalPage: React.FC = () => {
-    const { user, profile, loading: authLoading, signOut, organizations, activeOrganization, setActiveOrganization } = useAuth();
+    const {
+        user,
+        profile,
+        loading: authLoading,
+        signOut,
+        organizations,
+        activeOrganization,
+        setActiveOrganization,
+        refreshOrganizations,
+    } = useAuth();
 
     const [activeTab, setActiveTab] = useState<'story' | 'shared'>('story');
     const [showCaptureModal, setShowCaptureModal] = useState(false);
@@ -83,14 +92,26 @@ export const JournalPage: React.FC = () => {
     const [isMobileWsNavOpen, setIsMobileWsNavOpen] = useState(false);
 
     const effectiveOrgs = organizations || [];
-    const currentActiveOrg = activeOrganization || effectiveOrgs[0] || null;
+    const personalFallbackHandle = (
+        profile?.username ||
+        user?.user_metadata?.username ||
+        user?.user_metadata?.user_name ||
+        user?.email?.split('@')[0] ||
+        ''
+    ).replace(/^@+/, '').trim();
+    const currentActiveOrg =
+        activeOrganization ||
+        effectiveOrgs.find((o) => o.isPersonal || o.is_personal || String(o.id).startsWith('org_user_')) ||
+        effectiveOrgs[0] ||
+        null;
 
     const [currentWorkspaces, setCurrentWorkspaces] = useState<EcosystemWorkspaceItem[]>([]);
     const [activeWorkspace, setActiveWorkspace] = useState<EcosystemWorkspaceItem | null>(() => {
-        if (typeof window !== 'undefined') {
+        if (typeof window !== 'undefined' && currentActiveOrg?.id) {
+            const savedOrgId = localStorage.getItem('memcut_active_workspace_org_id');
             const savedId = localStorage.getItem('memcut_active_workspace_id');
             const savedName = localStorage.getItem('memcut_active_workspace_name');
-            if (savedId && savedName) {
+            if (savedOrgId && isSameOrgEntity(savedOrgId, currentActiveOrg.id) && savedId && savedName) {
                 return { id: savedId, name: savedName };
             }
         }
@@ -101,22 +122,47 @@ export const JournalPage: React.FC = () => {
     useEffect(() => {
         if (!currentActiveOrg?.id) {
             setCurrentWorkspaces([]);
+            setActiveWorkspace(null);
             return;
         }
+        const isPersonalOrg = Boolean(
+            currentActiveOrg.isPersonal ||
+            currentActiveOrg.is_personal ||
+            String(currentActiveOrg.id).startsWith('org_user_')
+        );
         let cancelled = false;
         const ctrl = new AbortController();
         fetchPlasticinTeams(currentActiveOrg.id, ctrl.signal).then((teams) => {
             if (cancelled) return;
-            setCurrentWorkspaces(teams);
-            if (teams.length > 0) {
+            const resolvedTeams: EcosystemWorkspaceItem[] =
+                teams.length > 0
+                    ? teams
+                    : isPersonalOrg
+                        ? [{
+                            id: currentActiveOrg.id,
+                            name: currentActiveOrg.name,
+                            isManagement: true,
+                            avatarUrl: currentActiveOrg.avatarUrl || null,
+                        }]
+                        : [];
+            setCurrentWorkspaces(resolvedTeams);
+            if (resolvedTeams.length > 0) {
+                const savedOrgId = typeof window !== 'undefined' ? localStorage.getItem('memcut_active_workspace_org_id') : null;
                 const savedId = typeof window !== 'undefined' ? localStorage.getItem('memcut_active_workspace_id') : null;
                 const savedName = typeof window !== 'undefined' ? localStorage.getItem('memcut_active_workspace_name') : null;
+                const savedMatchesOrg = Boolean(savedOrgId && isSameOrgEntity(savedOrgId, currentActiveOrg.id));
                 const matched =
-                    teams.find((w) => w.id === savedId || w.name === savedName) ||
-                    teams.find((w) => !w.isManagement) ||
-                    teams[0];
+                    (savedMatchesOrg
+                        ? resolvedTeams.find((w) => (savedId && w.id === savedId) || (savedName && w.name === savedName))
+                        : null) ||
+                    (isPersonalOrg
+                        ? resolvedTeams.find((w) => w.name.trim().toLowerCase() === currentActiveOrg.name.trim().toLowerCase()) ||
+                          resolvedTeams.find((w) => w.isManagement) ||
+                          resolvedTeams[0]
+                        : resolvedTeams.find((w) => !w.isManagement) || resolvedTeams[0]);
                 setActiveWorkspace(matched);
                 try {
+                    localStorage.setItem('memcut_active_workspace_org_id', currentActiveOrg.id);
                     localStorage.setItem('memcut_active_workspace_id', matched.id);
                     localStorage.setItem('memcut_active_workspace_name', matched.name);
                 } catch {}
@@ -128,7 +174,7 @@ export const JournalPage: React.FC = () => {
             cancelled = true;
             ctrl.abort();
         };
-    }, [currentActiveOrg?.id]);
+    }, [currentActiveOrg?.id, currentActiveOrg?.name, currentActiveOrg?.isPersonal, currentActiveOrg?.is_personal, currentActiveOrg?.avatarUrl]);
 
     // Resolve avatar URL safely (prioritize live Plasticin OIDC picture)
     const avatarUrl: string | null =
@@ -181,6 +227,7 @@ export const JournalPage: React.FC = () => {
 
     const handleSelectOrg = (org: typeof effectiveOrgs[0]) => {
         setActiveOrganization(org);
+        setActiveWorkspace(null);
         setIsOrgNavOpen(false);
         setIsMobileOrgNavOpen(false);
         broadcastActiveOrgChange({
@@ -196,6 +243,9 @@ export const JournalPage: React.FC = () => {
         setIsWsNavOpen(false);
         setIsMobileWsNavOpen(false);
         if (typeof window !== 'undefined') {
+            if (currentActiveOrg?.id) {
+                localStorage.setItem('memcut_active_workspace_org_id', currentActiveOrg.id);
+            }
             localStorage.setItem('memcut_active_workspace_id', ws.id);
             localStorage.setItem('memcut_active_workspace_name', ws.name);
         }
@@ -287,12 +337,16 @@ export const JournalPage: React.FC = () => {
                                 className="yolofuck-crumb-btn"
                                 onClick={() => {
                                     setIsWsNavOpen(false);
-                                    setIsOrgNavOpen(!isOrgNavOpen);
+                                    const nextOpen = !isOrgNavOpen;
+                                    setIsOrgNavOpen(nextOpen);
+                                    if (nextOpen && effectiveOrgs.length === 0) {
+                                        refreshOrganizations();
+                                    }
                                 }}
                                 title="Active Organization"
                             >
                                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                    {currentActiveOrg?.name || 'Personal'}
+                                    {currentActiveOrg?.name || personalFallbackHandle || 'Organization'}
                                 </span>
                                 <ChevronDown size={12} className={`yolofuck-chevron ${isOrgNavOpen ? 'open' : ''}`} />
                             </button>
@@ -344,7 +398,7 @@ export const JournalPage: React.FC = () => {
                                 title="Active Workspace"
                             >
                                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                    {activeWorkspace?.name || currentActiveOrg?.name || 'Workspace'}
+                                    {activeWorkspace?.name || currentActiveOrg?.name || personalFallbackHandle || 'Workspace'}
                                 </span>
                                 <ChevronDown size={12} className={`yolofuck-chevron ${isWsNavOpen ? 'open' : ''}`} />
                             </button>
@@ -652,11 +706,15 @@ export const JournalPage: React.FC = () => {
                         style={{ width: '100%', justifyContent: 'space-between', background: '#161b22', border: '1px solid #30363d', borderRadius: '6px', padding: '4px 8px', maxWidth: '100%' }}
                         onClick={() => {
                             setIsMobileWsNavOpen(false);
-                            setIsMobileOrgNavOpen(!isMobileOrgNavOpen);
+                            const nextOpen = !isMobileOrgNavOpen;
+                            setIsMobileOrgNavOpen(nextOpen);
+                            if (nextOpen && effectiveOrgs.length === 0) {
+                                refreshOrganizations();
+                            }
                         }}
                     >
                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                            {currentActiveOrg?.name || 'Personal'}
+                            {currentActiveOrg?.name || personalFallbackHandle || 'Organization'}
                         </span>
                         <ChevronDown size={12} className={`yolofuck-chevron ${isMobileOrgNavOpen ? 'open' : ''}`} />
                     </button>
@@ -706,7 +764,7 @@ export const JournalPage: React.FC = () => {
                         }}
                     >
                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                            {activeWorkspace?.name || currentActiveOrg?.name || 'Workspace'}
+                            {activeWorkspace?.name || currentActiveOrg?.name || personalFallbackHandle || 'Workspace'}
                         </span>
                         <ChevronDown size={12} className={`yolofuck-chevron ${isMobileWsNavOpen ? 'open' : ''}`} />
                     </button>

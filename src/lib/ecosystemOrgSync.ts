@@ -239,20 +239,22 @@ export interface PlasticinDirectoryMember {
   role: string;
 }
 
-export async function fetchPlasticinOrganizations(signal?: AbortSignal): Promise<PlasticinDirectoryOrg[]> {
+export async function fetchPlasticinOrganizationsResult(
+  signal?: AbortSignal
+): Promise<{ ok: boolean; organizations: PlasticinDirectoryOrg[] }> {
   try {
     const headers = await getPlasticinAuthHeaders(false);
-    if (!headers['Authorization']) return [];
+    if (!headers['Authorization']) return { ok: false, organizations: [] };
     const res = await fetch(`${PlasticinDirectorySyncUrl}?action=organizations`, {
       headers,
       credentials: 'omit',
       cache: 'no-store',
       ...(signal ? { signal } : {}),
     });
-    if (!res.ok) return [];
+    if (!res.ok) return { ok: false, organizations: [] };
     const data = await res.json();
-    if (!data?.success || !Array.isArray(data.organizations)) return [];
-    return data.organizations.map((org: Record<string, unknown>) => {
+    if (!data?.success || !Array.isArray(data.organizations)) return { ok: false, organizations: [] };
+    const organizations = data.organizations.map((org: Record<string, unknown>) => {
       const cId = resolveCanonicalPlasticinOrgId(typeof org.id === 'string' ? org.id : '');
       const isPlatform = cId === PlatformPlasticinOrgId;
       const isPersonal = Boolean(org.isPersonal || org.is_personal || cId.startsWith('org_user_'));
@@ -266,17 +268,25 @@ export async function fetchPlasticinOrganizations(signal?: AbortSignal): Promise
         domain: sanitizeDisplayText(org.domain, 120) || undefined,
         description: sanitizeOrgDescription(org.description),
         planTier: typeof org.planTier === 'string' ? org.planTier : undefined,
+        role: typeof org.role === 'string' ? org.role : undefined,
         isPlatformOwned: isPlatform,
         is_personal: isPersonal,
         isPersonal,
         avatarUrl: sanitizeSafeUrl(rawAvatar, true),
       };
     });
+    return { ok: true, organizations };
   } catch (err) {
-    if (isAbortError(err)) return [];
-    console.warn('[EcosystemOrgSync] Failed to fetch Plasticin organizations:', err);
-    return [];
+    if (!isAbortError(err)) {
+      console.warn('[EcosystemOrgSync] Failed to fetch Plasticin organizations:', err);
+    }
+    return { ok: false, organizations: [] };
   }
+}
+
+export async function fetchPlasticinOrganizations(signal?: AbortSignal): Promise<PlasticinDirectoryOrg[]> {
+  const result = await fetchPlasticinOrganizationsResult(signal);
+  return result.organizations;
 }
 
 export async function fetchPlasticinDirectoryDetail(

@@ -16,7 +16,7 @@ import {
 import {
     PlatformPlasticinOrgId,
     PrimaryPlasticinOrgId,
-    fetchPlasticinOrganizations,
+    fetchPlasticinOrganizationsResult,
   getPlasticinAuthHeaders,
     isAbortError,
     isSameOrgEntity,
@@ -173,40 +173,42 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             const headers = await getPlasticinAuthHeaders(false);
             if (!headers['Authorization']) return;
             const ctrl = new AbortController();
-            const timer = setTimeout(() => ctrl.abort(), 3500);
+            const timer = setTimeout(() => ctrl.abort(), 10000);
             try {
-                const list = await fetchPlasticinOrganizations(ctrl.signal);
-            if (!mounted.current) return;
-            if (list.length === 0) {
-                setOrganizations([]);
-                setActiveOrganizationState(null);
-                try { localStorage.removeItem('memcut_organizations'); } catch {}
-                return;
-            }
-            setOrganizations(list);
-            try {
-                localStorage.setItem('memcut_organizations', JSON.stringify(list));
-            } catch {}
-            setActiveOrganizationState((prev) => {
-                const savedId = localStorage.getItem('memcut_active_org_id');
-                if (prev) {
-                    const existing = list.find((o) => isSameOrgEntity(o.id, prev.id));
-                    if (existing) return existing;
+                const { ok, organizations: list } = await fetchPlasticinOrganizationsResult(ctrl.signal);
+                if (!mounted.current || !ok) return;
+                if (list.length === 0) {
+                    return;
                 }
-                if (savedId && savedId !== 'personal') {
-                    const matched = list.find((o) => isSameOrgEntity(o.id, savedId));
-                    if (matched) return matched;
+                setOrganizations(list);
+                try {
+                    localStorage.setItem('memcut_organizations', JSON.stringify(list));
+                } catch {}
+                setActiveOrganizationState((prev) => {
+                    const savedId = localStorage.getItem('memcut_active_org_id');
+                    if (prev) {
+                        const existing = list.find((o) => isSameOrgEntity(o.id, prev.id));
+                        if (existing) return existing;
+                    }
+                    if (savedId && savedId !== 'personal') {
+                        const matched = list.find((o) => isSameOrgEntity(o.id, savedId));
+                        if (matched) return matched;
+                    }
+                    const personalOrg =
+                        list.find((o) => o.isPersonal || o.is_personal || String(o.id).startsWith('org_user_')) ||
+                        list[0] ||
+                        null;
+                    if (personalOrg) {
+                        try {
+                            localStorage.setItem('memcut_active_org_id', personalOrg.id);
+                        } catch {}
+                    }
+                    return personalOrg;
+                });
+            } catch (err) {
+                if (!isAbortError(err)) {
+                    console.warn('[Auth] Organization boot sync warning:', err);
                 }
-                return (
-                    list.find((o) => o.isPersonal || o.is_personal || String(o.id).startsWith('org_user_')) ||
-                    list[0] ||
-                    null
-                );
-            });
-        } catch (err) {
-            if (!isAbortError(err)) {
-                console.warn('[Auth] Organization boot sync warning:', err);
-            }
             } finally {
                 clearTimeout(timer);
                 refreshOrgsInFlightRef.current = null;
