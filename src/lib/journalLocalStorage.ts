@@ -15,6 +15,7 @@ export interface LocalJournalEntry {
     title?: string;
     createdAt: string;
     userId?: string;
+    workspaceKey?: string | null;
 }
 
 const DB_NAME = 'memcut_local_storage';
@@ -60,6 +61,7 @@ export async function saveLocalJournalRecording(entry: {
     transcription?: string;
     title?: string;
     userId?: string;
+    workspaceKey?: string | null;
     createdAt?: string;
     originalTakeNumber?: number;
 }): Promise<string> {
@@ -73,6 +75,7 @@ export async function saveLocalJournalRecording(entry: {
         title: entry.title || `Journal Take ${new Date().toLocaleDateString()}`,
         createdAt: entry.createdAt || new Date().toISOString(),
         userId: entry.userId,
+        workspaceKey: entry.workspaceKey ?? null,
     };
 
     return new Promise((resolve, reject) => {

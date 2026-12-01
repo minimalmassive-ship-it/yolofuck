@@ -251,6 +251,23 @@ export const JournalPage: React.FC = () => {
         }
     };
 
+    const isPersonalOrgActive = Boolean(
+        currentActiveOrg &&
+        (currentActiveOrg.isPersonal || currentActiveOrg.is_personal || String(currentActiveOrg.id).startsWith('org_user_'))
+    );
+    const isPersonalHeadWorkspace = Boolean(
+        !currentActiveOrg ||
+        (isPersonalOrgActive &&
+            (!activeWorkspace ||
+                activeWorkspace.isManagement ||
+                activeWorkspace.id === currentActiveOrg.id ||
+                activeWorkspace.name.trim().toLowerCase() === currentActiveOrg.name.trim().toLowerCase()))
+    );
+    const activeWorkspaceKey =
+        !currentActiveOrg || isPersonalHeadWorkspace
+            ? null
+            : `${currentActiveOrg.id}::${activeWorkspace?.id || currentActiveOrg.id}`;
+
     // Desktop search: expand on icon click, collapse on outside click or submit
     const handleDesktopSearchIconClick = useCallback(() => {
         if (!isSearchExpanded) {
@@ -804,15 +821,26 @@ export const JournalPage: React.FC = () => {
             </div>
 
             {/* Main Content Area */}
-            <main className="yolofuck-content">
+            <main
+                className="yolofuck-content"
+                style={showChatModal ? { overflow: 'hidden', display: 'flex', flexDirection: 'column', padding: 0 } : undefined}
+            >
                 {authLoading ? (
                     <div className="yolofuck-loading-wrap">
                         <Loader2 size={24} className="vizja-spin" color="#10b981" />
                         <span>Loading Memcut journal...</span>
                     </div>
+                ) : showChatModal ? (
+                    <PlasticinChatModal
+                        isOpen={showChatModal}
+                        onClose={() => setShowChatModal(false)}
+                        onOpenOrgSettings={() => setShowOrgSettingsModal(true)}
+                    />
                 ) : activeTab === 'story' ? (
                     <JournalStoryView 
-                        projectId={null} 
+                        projectId={null}
+                        workspaceKey={activeWorkspaceKey}
+                        isPersonalWorkspace={isPersonalHeadWorkspace}
                         searchQuery={searchQuery}
                         onSearchChange={setSearchQuery}
                         onOpenRecord={() => setShowCaptureModal(true)}
@@ -878,6 +906,7 @@ export const JournalPage: React.FC = () => {
                 <JournalVideoCaptureModal 
                     onClose={() => setShowCaptureModal(false)}
                     projectId={null}
+                    workspaceKey={activeWorkspaceKey}
                     onClipSaved={() => {
                         setShowCaptureModal(false);
                     }}
@@ -903,13 +932,6 @@ export const JournalPage: React.FC = () => {
             {showFriendsModal && (
                 <FriendsPageModal onClose={() => setShowFriendsModal(false)} />
             )}
-
-            {/* Plasticin Ecosystem Chat Modal (Fullscreen) */}
-            <PlasticinChatModal 
-                isOpen={showChatModal} 
-                onClose={() => setShowChatModal(false)} 
-                onOpenOrgSettings={() => setShowOrgSettingsModal(true)}
-            />
 
             {/* Organization Settings Modal */}
             <OrganizationSettingsModal

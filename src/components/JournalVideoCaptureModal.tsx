@@ -30,6 +30,7 @@ import './JournalVideoCaptureModal.css';
 interface JournalVideoCaptureModalProps {
     onClose: () => void;
     projectId: string | null;
+    workspaceKey?: string | null;
     onClipSaved?: () => void;
 }
 
@@ -69,6 +70,7 @@ function formatSessionTime(ms: number): string {
 export const JournalVideoCaptureModal: React.FC<JournalVideoCaptureModalProps> = ({
     onClose,
     projectId,
+    workspaceKey = null,
     onClipSaved,
 }) => {
     const { user, profile } = useAuth();
@@ -258,6 +260,7 @@ export const JournalVideoCaptureModal: React.FC<JournalVideoCaptureModalProps> =
                     transcription: fullTranscription,
                     title: `Journal Take ${i + 1} (${new Date().toLocaleDateString()})`,
                     userId: user.id,
+                    workspaceKey,
                     createdAt: new Date(nowBase + i * 500).toISOString(),
                 });
             }
@@ -318,7 +321,8 @@ export const JournalVideoCaptureModal: React.FC<JournalVideoCaptureModalProps> =
                         fullTranscription || null, // attached transcription in background
                         i,
                         clip.durationMs,
-                        i === 0 ? firstThumbBlob : null
+                        i === 0 ? firstThumbBlob : null,
+                        workspaceKey
                     );
                 }
 
@@ -340,7 +344,7 @@ export const JournalVideoCaptureModal: React.FC<JournalVideoCaptureModalProps> =
         } finally {
             setIsSaving(false);
         }
-    }, [user?.id, recordedClips, isRecording, isSaving, projectId, transcription, liveWord, onClipSaved, journalConfig.localStorageOnly]);
+    }, [user?.id, recordedClips, isRecording, isSaving, projectId, workspaceKey, transcription, liveWord, onClipSaved, journalConfig.localStorageOnly]);
 
     // ── 30-Second Limit Watcher (Smooth 30ms interval for 0.00 timer precision) ──
     useEffect(() => {

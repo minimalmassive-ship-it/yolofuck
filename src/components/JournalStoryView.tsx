@@ -43,6 +43,7 @@ import {
     getDayCustomOrder,
     setDayCustomOrder,
     resetDayCustomOrder,
+    getClipWorkspaceMap,
     type JournalClip,
 } from '../lib/journalStoryService';
 import { getAllLocalJournalRecordings, deleteLocalJournalRecording } from '../lib/journalLocalStorage';
@@ -53,6 +54,8 @@ import './JournalStoryView.css';
 
 interface JournalStoryViewProps {
     projectId?: string | null;
+    workspaceKey?: string | null;
+    isPersonalWorkspace?: boolean;
     searchQuery?: string;
     onSearchChange?: (q: string) => void;
     onOpenRecord?: () => void;
@@ -108,7 +111,9 @@ function getMimeTypeFromUrl(url: string): string {
 }
 
 export const JournalStoryView: React.FC<JournalStoryViewProps> = ({ 
-    projectId: _projectId, 
+    projectId: _projectId,
+    workspaceKey = null,
+    isPersonalWorkspace = true,
     searchQuery = '',
     onOpenRecord,
     onNavigateToShared
@@ -436,6 +441,7 @@ export const JournalStoryView: React.FC<JournalStoryViewProps> = ({
                     id: loc.id,
                     user_id: user.id,
                     project_id: null,
+                    workspace_key: loc.workspaceKey ?? null,
                     clip_url: URL.createObjectURL(loc.blob),
                     thumbnail_url: null,
                     transcription: loc.transcription || null,
@@ -520,11 +526,22 @@ export const JournalStoryView: React.FC<JournalStoryViewProps> = ({
         // Ensure today is always present
         map.set(today, []);
 
+        // Filter strictly by active workspace (legacy untagged clips belong exclusively to personal workspace)
+        const localWsMap = getClipWorkspaceMap();
+        const workspaceFilteredClips = allClips.filter((clip) => {
+            const clipWsKey = clip.workspace_key || localWsMap[clip.id] || null;
+            if (isPersonalWorkspace) {
+                return !clipWsKey || (workspaceKey ? clipWsKey === workspaceKey : false);
+            }
+            if (!workspaceKey) return false;
+            return clipWsKey === workspaceKey || Boolean(_projectId && clip.project_id === _projectId);
+        });
+
         // Filter by spoken word search query if present
         const query = searchQuery.trim().toLowerCase();
         const filteredClips = query
-            ? allClips.filter(c => c.transcription?.toLowerCase().includes(query))
-            : allClips;
+            ? workspaceFilteredClips.filter(c => c.transcription?.toLowerCase().includes(query))
+            : workspaceFilteredClips;
 
         for (const clip of filteredClips) {
             const date = clip.clip_date || clip.created_at.slice(0, 10);
@@ -568,7 +585,7 @@ export const JournalStoryView: React.FC<JournalStoryViewProps> = ({
         entries.sort(([dateA], [dateB]) => dateB.localeCompare(dateA));
 
         return entries;
-    }, [allClips, searchQuery, user?.id, reorderVersion]);
+    }, [allClips, searchQuery, user?.id, reorderVersion, isPersonalWorkspace, workspaceKey, _projectId]);
 
     const todayDate = getLocalDateISO();
     const todayEntry = groupedDays.find(item => item && item[0] === todayDate);

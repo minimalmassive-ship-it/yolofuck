@@ -36,6 +36,7 @@ export interface JournalClip {
     id: string;
     user_id: string;
     project_id: string | null;
+    workspace_key?: string | null;
     clip_url: string;
     thumbnail_url: string | null;
     transcription: string | null;
@@ -415,6 +416,29 @@ export async function captureAndUploadVideoThumbnail(
     }
 }
 
+const CLIP_WORKSPACE_MAP_KEY = 'memcut_clip_workspace_map_v1';
+
+export function getClipWorkspaceMap(): Record<string, string> {
+    if (typeof window === 'undefined') return {};
+    try {
+        const raw = localStorage.getItem(CLIP_WORKSPACE_MAP_KEY);
+        if (!raw) return {};
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' ? (parsed as Record<string, string>) : {};
+    } catch {
+        return {};
+    }
+}
+
+export function setClipWorkspaceKey(clipId: string, workspaceKey: string | null | undefined): void {
+    if (typeof window === 'undefined' || !clipId || !workspaceKey) return;
+    try {
+        const map = getClipWorkspaceMap();
+        map[clipId] = workspaceKey;
+        localStorage.setItem(CLIP_WORKSPACE_MAP_KEY, JSON.stringify(map));
+    } catch {}
+}
+
 /** Upload a video clip blob to storage and insert a DB row */
 export async function saveClip(
     userId: string,
@@ -423,7 +447,8 @@ export async function saveClip(
     transcription: string | null,
     order: number,
     durationMs: number = 0,
-    thumbBlob?: Blob | null
+    thumbBlob?: Blob | null,
+    workspaceKey?: string | null
 ): Promise<JournalClip | null> {
     const today = getLocalDateISO();
     const extension = clipBlob.type.includes('mp4') ? 'mp4' : 'webm';
@@ -489,31 +514,54 @@ export async function saveClip(
         }
     }
 
-    // 4. Insert DB row
+    // 4. Insert DB row (include workspace_key when set, with graceful fallback if column migration not yet applied)
     if (!isValidUuid(userId)) return null;
     const safeProjectId = sanitizeOptionalUuid(projectId);
-    const { data, error: insertErr } = await supabase
+    const basePayload: Record<string, unknown> = {
+        user_id: userId,
+        project_id: safeProjectId,
+        clip_url: clipUrl,
+        thumbnail_url: thumbnailUrl,
+        transcription,
+        duration_ms: durationMs,
+        clip_order: order,
+        clip_date: today,
+        is_merged: false,
+    };
+    const insertPayload = workspaceKey ? { ...basePayload, workspace_key: workspaceKey } : basePayload;
+
+    let { data, error: insertErr } = await supabase
         .from('journal_clips')
-        .insert({
-            user_id: userId,
-            project_id: safeProjectId,
-            clip_url: clipUrl,
-            thumbnail_url: thumbnailUrl,
-            transcription,
-            duration_ms: durationMs,
-            clip_order: order,
-            clip_date: today,
-            is_merged: false,
-        })
+        .insert(insertPayload)
         .select()
         .single();
+
+    if (
+        insertErr &&
+        workspaceKey &&
+        (insertErr.code === '42703' ||
+            insertErr.code === 'PGRST204' ||
+            String(insertErr.message || '').includes('workspace_key'))
+    ) {
+        const retry = await supabase
+            .from('journal_clips')
+            .insert(basePayload)
+            .select()
+            .single();
+        data = retry.data;
+        insertErr = retry.error;
+    }
 
     if (insertErr) {
         console.error('[JournalStory] clip insert error:', insertErr);
         return null;
     }
 
-    return data;
+    if (data?.id && workspaceKey) {
+        setClipWorkspaceKey(data.id, workspaceKey);
+    }
+
+    return data ? { ...data, workspace_key: data.workspace_key ?? workspaceKey ?? null } : null;
 }
 
 /** Save a text entry to the journal chat */
