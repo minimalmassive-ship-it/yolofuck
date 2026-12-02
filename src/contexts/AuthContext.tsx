@@ -175,9 +175,35 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             const ctrl = new AbortController();
             const timer = setTimeout(() => ctrl.abort(), 10000);
             try {
-                const { ok, organizations: list } = await fetchPlasticinOrganizationsResult(ctrl.signal);
+                const { ok, organizations: initialList } = await fetchPlasticinOrganizationsResult(ctrl.signal);
                 if (!mounted.current || !ok) return;
-                if (list.length === 0) {
+                let list = initialList;
+                const hasPersonalOrg = list.some(
+                    (o) => o.isPersonal || o.is_personal || String(o.id).startsWith('org_user_')
+                );
+                if (!hasPersonalOrg) {
+                    try {
+                        const headers = await getPlasticinAuthHeaders(true);
+                        if (headers['Authorization']) {
+                            const syncRes = await fetch('https://plasticin.com/api/directory/sync', {
+                                method: 'POST',
+                                headers,
+                                credentials: 'omit',
+                                signal: ctrl.signal,
+                                body: JSON.stringify({ action: 'sync_personal_org' }),
+                            });
+                            if (syncRes.ok) {
+                                const refreshed = await fetchPlasticinOrganizationsResult(ctrl.signal);
+                                if (refreshed.ok && refreshed.organizations.length > 0) {
+                                    list = refreshed.organizations;
+                                }
+                            }
+                        }
+                    } catch {
+                        // Non-fatal fallback
+                    }
+                }
+                if (!mounted.current || list.length === 0) {
                     return;
                 }
                 setOrganizations(list);

@@ -528,13 +528,43 @@ export async function saveClip(
         clip_date: today,
         is_merged: false,
     };
-    const insertPayload = workspaceKey ? { ...basePayload, workspace_key: workspaceKey } : basePayload;
+    const parsedScope = typeof workspaceKey === 'string' && workspaceKey.includes('::')
+        ? workspaceKey.split('::')
+        : null;
+    const canonicalOrgId = parsedScope?.[0]?.trim() || null;
+    const canonicalTeamId = parsedScope?.[1]?.trim() || null;
+
+    const workspaceOnlyPayload = workspaceKey ? { ...basePayload, workspace_key: workspaceKey } : basePayload;
+    const insertPayload = workspaceKey
+        ? {
+              ...workspaceOnlyPayload,
+              ...(canonicalOrgId ? { canonical_org_id: canonicalOrgId } : {}),
+              ...(canonicalTeamId ? { canonical_team_id: canonicalTeamId } : {}),
+          }
+        : basePayload;
 
     let { data, error: insertErr } = await supabase
         .from('journal_clips')
         .insert(insertPayload)
         .select()
         .single();
+
+    if (
+        insertErr &&
+        workspaceKey &&
+        (insertErr.code === '42703' ||
+            insertErr.code === 'PGRST204' ||
+            String(insertErr.message || '').includes('canonical_org_id') ||
+            String(insertErr.message || '').includes('canonical_team_id'))
+    ) {
+        const retryWs = await supabase
+            .from('journal_clips')
+            .insert(workspaceOnlyPayload)
+            .select()
+            .single();
+        data = retryWs.data;
+        insertErr = retryWs.error;
+    }
 
     if (
         insertErr &&

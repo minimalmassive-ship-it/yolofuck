@@ -137,6 +137,7 @@ export function isManagementAliasId(rawId?: string | null): boolean {
     trimmed === 'team_plst_mgmt' ||
     trimmed === 'singularity-management' ||
     trimmed === 'plasticin-management' ||
+    /^team_user_[a-z0-9_-]+$/i.test(trimmed) ||
     /^team_[a-z0-9-]+_mgmt$/i.test(trimmed) ||
     /^mgmt_/i.test(trimmed)
   );
@@ -245,7 +246,7 @@ export async function fetchPlasticinOrganizationsResult(
   try {
     const headers = await getPlasticinAuthHeaders(false);
     if (!headers['Authorization']) return { ok: false, organizations: [] };
-    const res = await fetch(`${PlasticinDirectorySyncUrl}?action=organizations`, {
+    const res = await fetch(`${PlasticinDirectorySyncUrl}?action=organizations&ensurePersonal=1`, {
       headers,
       credentials: 'omit',
       cache: 'no-store',
@@ -414,28 +415,25 @@ export async function publishOrganizationUpdateToEcosystem(params: {
     };
 
     try {
-      const rtClient = getPlasticinRealtimeClient();
-      const channel = rtClient.channel('ecosystem-org-sync');
-      const anyChannel = channel as unknown as {
-        httpSend?: (event: string, payload: unknown) => Promise<unknown>;
+      const eventEnvelope = {
+        type: 'ORGANIZATION_UPDATED',
+        payload: broadcastPayload,
+        ...broadcastPayload,
       };
-      if (typeof anyChannel.httpSend === 'function') {
-        anyChannel.httpSend('ORGANIZATION_UPDATED', broadcastPayload).catch(() => {});
-      } else {
-        channel.subscribe((status) => {
-          if (status === 'SUBSCRIBED') {
-            channel
-              .send({
-                type: 'broadcast',
-                event: 'ORGANIZATION_UPDATED',
-                payload: broadcastPayload,
-              })
-              .catch(() => {});
-          }
-        });
+      if (typeof BroadcastChannel !== 'undefined') {
+        for (const chName of ['plasticin-directory', 'plasticin-ecosystem-sync']) {
+          try {
+            const bc = new BroadcastChannel(chName);
+            bc.postMessage(eventEnvelope);
+            bc.close();
+          } catch {}
+        }
+      }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('plasticin:directory-updated', { detail: eventEnvelope }));
       }
     } catch (rtErr) {
-      console.warn('[EcosystemOrgSync] Realtime broadcast warning:', rtErr);
+      console.warn('[EcosystemOrgSync] Local broadcast warning:', rtErr);
     }
 
     return {
@@ -459,61 +457,84 @@ export interface OrgSyncHandlers {
 }
 
 const activeSubscribers = new Set<OrgSyncHandlers>();
-let sharedSyncChannel: RealtimeChannel | null = null;
+let localSyncCleanup: (() => void) | null = null;
 
-function ensureSharedSyncChannel(): void {
-  if (sharedSyncChannel) return;
-  const client = getPlasticinRealtimeClient();
-  try {
-    sharedSyncChannel = client
-      .channel('ecosystem-org-sync')
-      .on('broadcast', { event: 'ORGANIZATION_UPDATED' }, ({ payload }) => {
-        if (!payload?.name) return;
-        const cId = resolveCanonicalPlasticinOrgId(payload.canonicalId || payload.id);
-        const cleanName = sanitizeOrgName(payload.name, '');
-        if (!cleanName) return;
-        if (cId !== PlatformPlasticinOrgId && cleanName === 'Plasticin') return;
-        const cleanDesc =
-          payload.description !== undefined ? sanitizeOrgDescription(payload.description) : undefined;
-        activeSubscribers.forEach((sub) =>
-          sub.onOrganizationUpdated({ id: cId, name: cleanName, description: cleanDesc })
-        );
-      })
-      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'organizations' }, (payload) => {
-        const row = payload?.new as { id?: string; name?: string; description?: string } | undefined;
-        if (!row?.name) return;
-        const cId = resolveCanonicalPlasticinOrgId(row.id);
-        if (cId !== PlatformPlasticinOrgId && row.name === 'Plasticin') return;
-        const cleanName = sanitizeOrgName(row.name, '');
-        if (!cleanName) return;
-        const cleanDesc =
-          typeof row.description === 'string' ? sanitizeOrgDescription(row.description) : undefined;
-        activeSubscribers.forEach((sub) =>
-          sub.onOrganizationUpdated({ id: cId, name: cleanName, description: cleanDesc })
-        );
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'organization_teams' }, () => {
-        activeSubscribers.forEach((sub) => sub.onTeamsUpdated?.());
-      })
-      .subscribe();
-  } catch (err) {
-    console.warn('[EcosystemOrgSync] Subscribe warning:', err);
+function ensureLocalSyncBridge(): void {
+  if (localSyncCleanup || typeof window === 'undefined') return;
+  const cleanups: Array<() => void> = [];
+
+  const handleEvent = (rawEvent: unknown) => {
+    const evt = (rawEvent && typeof rawEvent === 'object' ? rawEvent : {}) as {
+      type?: string;
+      event?: string;
+      payload?: { id?: string; canonicalId?: string; name?: string; description?: string };
+      id?: string;
+      canonicalId?: string;
+      name?: string;
+      description?: string;
+    };
+    const typeName = String(evt.type || evt.event || '').toUpperCase();
+    const payload = evt.payload && typeof evt.payload === 'object' ? evt.payload : evt;
+
+    if (
+      typeName === 'TEAMS_CHANGED' ||
+      typeName === 'TEAM_CREATED' ||
+      typeName === 'TEAM_UPDATED' ||
+      typeName === 'TEAM_DELETED'
+    ) {
+      activeSubscribers.forEach((sub) => sub.onTeamsUpdated?.());
+      return;
+    }
+
+    if (payload?.name) {
+      const cId = resolveCanonicalPlasticinOrgId(payload.canonicalId || payload.id);
+      const cleanName = sanitizeOrgName(payload.name, '');
+      if (!cleanName) return;
+      if (cId !== PlatformPlasticinOrgId && cleanName === 'Plasticin') return;
+      const cleanDesc =
+        payload.description !== undefined ? sanitizeOrgDescription(payload.description) : undefined;
+      activeSubscribers.forEach((sub) =>
+        sub.onOrganizationUpdated({ id: cId, name: cleanName, description: cleanDesc })
+      );
+    }
+  };
+
+  if (typeof BroadcastChannel !== 'undefined') {
+    for (const chName of ['plasticin-directory', 'plasticin-ecosystem-sync']) {
+      try {
+        const bc = new BroadcastChannel(chName);
+        bc.onmessage = (msg) => handleEvent(msg?.data);
+        cleanups.push(() => bc.close());
+      } catch {}
+    }
   }
+
+  const onWindowUpdate = (ev: Event) => handleEvent((ev as CustomEvent).detail);
+  window.addEventListener('plasticin:directory-updated', onWindowUpdate);
+  cleanups.push(() => window.removeEventListener('plasticin:directory-updated', onWindowUpdate));
+
+  localSyncCleanup = () => {
+    for (const cleanup of cleanups) {
+      try {
+        cleanup();
+      } catch {}
+    }
+  };
 }
 
 export function subscribeToEcosystemOrgSync(handlers: OrgSyncHandlers): () => void {
   activeSubscribers.add(handlers);
-  ensureSharedSyncChannel();
+  ensureLocalSyncBridge();
 
   return () => {
     activeSubscribers.delete(handlers);
-    if (activeSubscribers.size === 0 && sharedSyncChannel) {
+    if (activeSubscribers.size === 0 && localSyncCleanup) {
       try {
-        getPlasticinRealtimeClient().removeChannel(sharedSyncChannel);
+        localSyncCleanup();
       } catch {
         // Ignore cleanup error
       }
-      sharedSyncChannel = null;
+      localSyncCleanup = null;
     }
   };
 }

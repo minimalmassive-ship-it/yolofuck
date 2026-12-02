@@ -134,12 +134,15 @@ export const JournalPage: React.FC = () => {
         const ctrl = new AbortController();
         fetchPlasticinTeams(currentActiveOrg.id, ctrl.signal).then((teams) => {
             if (cancelled) return;
+            const fallbackPersonalHeadId = String(currentActiveOrg.id).startsWith('org_user_')
+                ? `team_user_${String(currentActiveOrg.id).slice('org_user_'.length)}`
+                : currentActiveOrg.id;
             const resolvedTeams: EcosystemWorkspaceItem[] =
                 teams.length > 0
                     ? teams
                     : isPersonalOrg
                         ? [{
-                            id: currentActiveOrg.id,
+                            id: fallbackPersonalHeadId,
                             name: currentActiveOrg.name,
                             isManagement: true,
                             avatarUrl: currentActiveOrg.avatarUrl || null,
