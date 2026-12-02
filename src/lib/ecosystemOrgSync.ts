@@ -246,7 +246,7 @@ export async function fetchPlasticinOrganizationsResult(
   try {
     const headers = await getPlasticinAuthHeaders(false);
     if (!headers['Authorization']) return { ok: false, organizations: [] };
-    const res = await fetch(`${PlasticinDirectorySyncUrl}?action=organizations&ensurePersonal=1`, {
+    const res = await fetch(`${PlasticinDirectorySyncUrl}?action=organizations&ensurePersonal=1&callerApp=memcut&enforceAppScope=1`, {
       headers,
       credentials: 'omit',
       cache: 'no-store',
@@ -255,7 +255,15 @@ export async function fetchPlasticinOrganizationsResult(
     if (!res.ok) return { ok: false, organizations: [] };
     const data = await res.json();
     if (!data?.success || !Array.isArray(data.organizations)) return { ok: false, organizations: [] };
-    const organizations = data.organizations.map((org: Record<string, unknown>) => {
+    const organizations = (data.organizations as Array<Record<string, unknown>>)
+      .filter((org) => {
+        const ca =
+          org.callerAppAccess && typeof org.callerAppAccess === 'object'
+            ? (org.callerAppAccess as Record<string, unknown>)
+            : null;
+        return !ca || ca.memcut !== false;
+      })
+      .map((org: Record<string, unknown>) => {
       const cId = resolveCanonicalPlasticinOrgId(typeof org.id === 'string' ? org.id : '');
       const isPlatform = cId === PlatformPlasticinOrgId;
       const isPersonal = Boolean(org.isPersonal || org.is_personal || cId.startsWith('org_user_'));
@@ -572,7 +580,7 @@ export async function fetchPlasticinTeams(
     const headers = await getPlasticinAuthHeaders(false);
     if (!headers['Authorization']) return [];
     const res = await fetch(
-      `${PlasticinDirectorySyncUrl}?orgId=${encodeURIComponent(canonicalOrgId)}&action=teams`,
+      `${PlasticinDirectorySyncUrl}?orgId=${encodeURIComponent(canonicalOrgId)}&action=teams&callerApp=memcut&enforceAppScope=1`,
       {
         headers,
         credentials: 'omit',
@@ -590,7 +598,12 @@ export async function fetchPlasticinTeams(
       if (!name || slug === 'test') continue;
       const desc = typeof t.description === 'string' ? t.description : '';
       const apps = (t.connected_apps || t.connectedApps) as Record<string, unknown> | undefined;
+      const callerApps =
+        t.callerAppAccess && typeof t.callerAppAccess === 'object'
+          ? (t.callerAppAccess as Record<string, unknown>)
+          : null;
       if (apps && apps.memcut === false) continue;
+      if (callerApps && callerApps.memcut === false) continue;
       if (desc.includes('<!--connected:')) {
         const m = desc.match(/<!--connected:([^>]+)-->/i);
         if (m && !m[1].split(',').map((s) => s.trim().toLowerCase()).includes('memcut')) {
