@@ -88,6 +88,13 @@ export const JournalPage: React.FC = () => {
     const [showFriendsModal, setShowFriendsModal] = useState(false);
     const [showChatModal, setShowChatModal] = useState(false);
     const [showAiSidebar, setShowAiSidebar] = useState(false);
+    const [aiThreadsOpen, setAiThreadsOpen] = useState<boolean>(() => {
+        try {
+            return typeof window !== 'undefined' ? window.localStorage.getItem('plasticin_ai_threads_open') !== 'false' : true;
+        } catch {
+            return true;
+        }
+    });
     const aiIframeRef = useRef<HTMLIFrameElement | null>(null);
     const isAiIframeLoadedRef = useRef(false);
     const [showOrgSettingsModal, setShowOrgSettingsModal] = useState(false);
@@ -369,6 +376,12 @@ export const JournalPage: React.FC = () => {
             if (event.data?.type === 'PLASTICIN_EMBED_READY') {
                 isAiIframeLoadedRef.current = true;
                 sendAiEmbedAuth();
+            } else if (event.data?.type === 'PLASTICIN_AI_THREADS_TOGGLE' && typeof event.data.open === 'boolean') {
+                const nextOpen = Boolean(event.data.open);
+                setAiThreadsOpen(nextOpen);
+                try {
+                    window.localStorage.setItem('plasticin_ai_threads_open', String(nextOpen));
+                } catch {}
             } else if (event.data?.type === 'PLASTICIN_AI_CLOSE') {
                 setShowAiSidebar(false);
             }
@@ -1035,8 +1048,9 @@ export const JournalPage: React.FC = () => {
                         top: '56px',
                         right: 0,
                         bottom: 0,
-                        width: '400px',
+                        width: aiThreadsOpen ? '628px' : '400px',
                         maxWidth: '100vw',
+                        transition: 'width 0.18s ease',
                         zIndex: 9000,
                         display: 'flex',
                         flexDirection: 'column',
