@@ -325,7 +325,7 @@ export const OrganizationSettingsModal: React.FC<OrganizationSettingsModalProps>
                                 Organization Settings
                             </h2>
                             <p style={{ margin: '2px 0 0 0', fontSize: '11px', color: '#A8A29E' }}>
-                                Synchronized across Plasticin, Ideanite, ArchiMantis, NanCat, and Memcut.
+                                Synchronized across Plasticin, Ideanite, Archimantis, NanCat, and Memcut.
                             </p>
                         </div>
                     </div>

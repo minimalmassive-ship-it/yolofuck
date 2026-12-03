@@ -121,7 +121,7 @@ export const PrivacyPolicyPage: React.FC = () => {
                 <td>Global / US (DPF, EU SCCs)</td>
               </tr>
               <tr>
-                <td><strong>Plasticin Core (<code>plasticin.com</code>)</strong></td>
+                <td><strong>Plasticin (<code>plasticin.com</code>)</strong></td>
                 <td>Plasticin ID OAuth 2.1 authentication, Org directory &amp; embedded Chat Hub</td>
                 <td>Poland / EU &amp; EU Cloud (Zero-Trust IAM)</td>
               </tr>

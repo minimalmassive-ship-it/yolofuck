@@ -58,7 +58,7 @@ export const DpaPage: React.FC = () => {
           <span className="memcut-legal-num">03.</span> Authorized Subprocessors vs. Customer BYOK &amp; MCP Agents
         </h2>
         <p>
-          Core infrastructure subprocessors (<strong>Supabase, Vercel, Cloudflare, Plasticin Core</strong>) operate under GDPR Art. 28(4) flow-down terms and 2021 EU SCCs where applicable. When Customers supply BYOK keys (Deepgram, Groq, Gemini, DeepSeek, OpenRouter, OpenAI, Gladia, AssemblyAI) or authorize external MCP AI agents via Plasticin Gateway, those third-party providers operate directly on Customer&apos;s own instructions and contractual accounts.
+          Core infrastructure subprocessors (<strong>Supabase, Vercel, Cloudflare, Plasticin</strong>) operate under GDPR Art. 28(4) flow-down terms and 2021 EU SCCs where applicable. When Customers supply BYOK keys (Deepgram, Groq, Gemini, DeepSeek, OpenRouter, OpenAI, Gladia, AssemblyAI) or authorize external MCP AI agents via Plasticin Gateway, those third-party providers operate directly on Customer&apos;s own instructions and contractual accounts.
         </p>
       </section>
 
