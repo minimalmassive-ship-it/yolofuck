@@ -30,7 +30,7 @@ import {
     MessageSquare,
     Building2,
     Check,
-    Sparkles,
+    Bot,
     Cpu,
     ExternalLink
 } from 'lucide-react';
@@ -49,6 +49,7 @@ import {
     broadcastActiveOrgChange,
     subscribeToActiveOrgSync,
     fetchPlasticinTeams,
+    getPlasticinAuthHeaders,
     PlatformPlasticinOrgId,
     sanitizeSafeUrl,
     type EcosystemWorkspaceItem,
@@ -87,6 +88,8 @@ export const JournalPage: React.FC = () => {
     const [showFriendsModal, setShowFriendsModal] = useState(false);
     const [showChatModal, setShowChatModal] = useState(false);
     const [showAiSidebar, setShowAiSidebar] = useState(false);
+    const aiIframeRef = useRef<HTMLIFrameElement | null>(null);
+    const isAiIframeLoadedRef = useRef(false);
     const [showOrgSettingsModal, setShowOrgSettingsModal] = useState(false);
 
     // Cross-Ecosystem Organization & Workspace State (Plasticin Parity)
@@ -327,6 +330,57 @@ export const JournalPage: React.FC = () => {
         window.addEventListener('journal_video_player_state', handlePlayerState);
         return () => window.removeEventListener('journal_video_player_state', handlePlayerState);
     }, []);
+
+    const sendAiEmbedAuth = useCallback(async () => {
+        if (!showAiSidebar || !isAiIframeLoadedRef.current || !aiIframeRef.current?.contentWindow || !user?.id) return;
+        try {
+            const authHeaders = await getPlasticinAuthHeaders(false);
+            const rawAuth = authHeaders['Authorization'] || '';
+            const token = rawAuth.replace(/^Bearer\s+/i, '').trim();
+            const handle = personalFallbackHandle ? `@${personalFallbackHandle}` : '';
+            aiIframeRef.current.contentWindow.postMessage(
+                {
+                    type: 'PLASTICIN_EMBED_AUTH',
+                    accessToken: token,
+                    organizationId: currentActiveOrg?.id || null,
+                    theme: 'dark',
+                    userProfile: {
+                        id: user.id,
+                        email: user.email || '',
+                        username: handle,
+                        displayName: profile?.display_name || profile?.full_name || personalFallbackHandle || 'Creator',
+                        avatarUrl: profile?.avatar_url || user.user_metadata?.avatar_url || '',
+                    },
+                },
+                'https://chat.plasticin.com'
+            );
+        } catch {
+            // ignore transient navigation errors
+        }
+    }, [showAiSidebar, user, profile, personalFallbackHandle, currentActiveOrg?.id]);
+
+    useEffect(() => {
+        if (!showAiSidebar) {
+            isAiIframeLoadedRef.current = false;
+            return;
+        }
+        const onMessage = (event: MessageEvent) => {
+            if (event.origin !== 'https://chat.plasticin.com') return;
+            if (event.data?.type === 'PLASTICIN_EMBED_READY') {
+                isAiIframeLoadedRef.current = true;
+                sendAiEmbedAuth();
+            } else if (event.data?.type === 'PLASTICIN_AI_CLOSE') {
+                setShowAiSidebar(false);
+            }
+        };
+        const onSessionChanged = () => sendAiEmbedAuth();
+        window.addEventListener('message', onMessage);
+        window.addEventListener('plasticin_oidc_session_changed', onSessionChanged);
+        return () => {
+            window.removeEventListener('message', onMessage);
+            window.removeEventListener('plasticin_oidc_session_changed', onSessionChanged);
+        };
+    }, [showAiSidebar, sendAiEmbedAuth]);
 
     return (
         <div className="yolofuck-root">
@@ -611,7 +665,7 @@ export const JournalPage: React.FC = () => {
                                             setShowAiSidebar((prev) => !prev);
                                         }}
                                     >
-                                        <Sparkles size={14} color="#C8F931" />
+                                        <Bot size={14} color="#C8F931" />
                                         <span>AI Chat Sidebar</span>
                                     </button>
 
@@ -972,7 +1026,7 @@ export const JournalPage: React.FC = () => {
                 workspaces={currentWorkspaces}
             />
 
-            {/* Unified Plasticin AI Chat Right Sidebar (Live-Synced with chat.plasticin.com AI Tab) */}
+            {/* Unified Plasticin AI Chat Right Sidebar (single header row owned by chat.plasticin.com) */}
             {showAiSidebar && user && (
                 <aside
                     aria-label="Plasticin AI Chat Sidebar"
@@ -991,46 +1045,13 @@ export const JournalPage: React.FC = () => {
                         boxShadow: '-8px 0 28px rgba(0,0,0,0.45)',
                     }}
                 >
-                    <div
-                        style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            padding: '8px 12px',
-                            borderBottom: '1px solid #262420',
-                            background: '#191815',
-                            flexShrink: 0,
-                        }}
-                    >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', fontWeight: 700, color: '#F5F5F4' }}>
-                            <Sparkles size={14} color="#C8F931" />
-                            <span>Plasticin AI</span>
-                            <span style={{ fontSize: '10px', padding: '1px 7px', borderRadius: '999px', background: 'rgba(200,249,49,0.14)', color: '#C8F931' }}>
-                                Live Sync
-                            </span>
-                        </div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                            <a
-                                href="https://chat.plasticin.com/?view=ai"
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                title="Open in chat.plasticin.com"
-                                style={{ padding: '4px', color: '#A8A29E', display: 'inline-flex' }}
-                            >
-                                <ExternalLink size={14} />
-                            </a>
-                            <button
-                                type="button"
-                                onClick={() => setShowAiSidebar(false)}
-                                title="Close AI Sidebar"
-                                style={{ border: 'none', background: 'transparent', color: '#A8A29E', cursor: 'pointer', padding: '4px', display: 'inline-flex' }}
-                            >
-                                <X size={15} />
-                            </button>
-                        </div>
-                    </div>
                     <iframe
+                        ref={aiIframeRef}
                         src={`https://chat.plasticin.com/?embed=true&view=ai&app=memcut&theme=dark${currentActiveOrg?.id ? `&orgId=${encodeURIComponent(currentActiveOrg.id)}` : ''}${activeWorkspaceKey ? `&workspaceId=${encodeURIComponent(activeWorkspaceKey)}` : ''}`}
+                        onLoad={() => {
+                            isAiIframeLoadedRef.current = true;
+                            sendAiEmbedAuth();
+                        }}
                         title="Plasticin AI Chat"
                         allow="camera; microphone; display-capture; autoplay; clipboard-write"
                         style={{ flex: 1, width: '100%', height: '100%', border: 'none', display: 'block' }}
