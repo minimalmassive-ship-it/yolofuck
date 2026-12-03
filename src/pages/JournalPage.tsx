@@ -29,7 +29,10 @@ import {
     Users,
     MessageSquare,
     Building2,
-    Check
+    Check,
+    Sparkles,
+    Cpu,
+    ExternalLink
 } from 'lucide-react';
 
 import JournalStoryView from '../components/JournalStoryView';
@@ -83,6 +86,7 @@ export const JournalPage: React.FC = () => {
     const [showQuestModal, setShowQuestModal] = useState(false);
     const [showFriendsModal, setShowFriendsModal] = useState(false);
     const [showChatModal, setShowChatModal] = useState(false);
+    const [showAiSidebar, setShowAiSidebar] = useState(false);
     const [showOrgSettingsModal, setShowOrgSettingsModal] = useState(false);
 
     // Cross-Ecosystem Organization & Workspace State (Plasticin Parity)
@@ -604,6 +608,30 @@ export const JournalPage: React.FC = () => {
                                         className="yolofuck-user-menu-item"
                                         onClick={() => {
                                             setShowUserMenu(false);
+                                            setShowAiSidebar((prev) => !prev);
+                                        }}
+                                    >
+                                        <Sparkles size={14} color="#C8F931" />
+                                        <span>AI Chat Sidebar</span>
+                                    </button>
+
+                                    <a
+                                        href="https://admin.plasticin.com/?nav=connectors-mcp"
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="yolofuck-user-menu-item"
+                                        style={{ textDecoration: 'none' }}
+                                        onClick={() => setShowUserMenu(false)}
+                                    >
+                                        <Cpu size={14} color="#58a6ff" />
+                                        <span>MCP &amp; AI Governance</span>
+                                    </a>
+
+                                    <button
+                                        type="button"
+                                        className="yolofuck-user-menu-item"
+                                        onClick={() => {
+                                            setShowUserMenu(false);
                                             setShowOrgSettingsModal(true);
                                         }}
                                     >
@@ -943,6 +971,72 @@ export const JournalPage: React.FC = () => {
                 activeWorkspace={activeWorkspace}
                 workspaces={currentWorkspaces}
             />
+
+            {/* Unified Plasticin AI Chat Right Sidebar (Live-Synced with chat.plasticin.com AI Tab) */}
+            {showAiSidebar && user && (
+                <aside
+                    aria-label="Plasticin AI Chat Sidebar"
+                    style={{
+                        position: 'fixed',
+                        top: '56px',
+                        right: 0,
+                        bottom: 0,
+                        width: '400px',
+                        maxWidth: '100vw',
+                        zIndex: 9000,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        background: '#12110F',
+                        borderLeft: '1px solid #2A2824',
+                        boxShadow: '-8px 0 28px rgba(0,0,0,0.45)',
+                    }}
+                >
+                    <div
+                        style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            padding: '8px 12px',
+                            borderBottom: '1px solid #262420',
+                            background: '#191815',
+                            flexShrink: 0,
+                        }}
+                    >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', fontWeight: 700, color: '#F5F5F4' }}>
+                            <Sparkles size={14} color="#C8F931" />
+                            <span>Plasticin AI</span>
+                            <span style={{ fontSize: '10px', padding: '1px 7px', borderRadius: '999px', background: 'rgba(200,249,49,0.14)', color: '#C8F931' }}>
+                                Live Sync
+                            </span>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                            <a
+                                href="https://chat.plasticin.com/?view=ai"
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title="Open in chat.plasticin.com"
+                                style={{ padding: '4px', color: '#A8A29E', display: 'inline-flex' }}
+                            >
+                                <ExternalLink size={14} />
+                            </a>
+                            <button
+                                type="button"
+                                onClick={() => setShowAiSidebar(false)}
+                                title="Close AI Sidebar"
+                                style={{ border: 'none', background: 'transparent', color: '#A8A29E', cursor: 'pointer', padding: '4px', display: 'inline-flex' }}
+                            >
+                                <X size={15} />
+                            </button>
+                        </div>
+                    </div>
+                    <iframe
+                        src={`https://chat.plasticin.com/?embed=true&view=ai&app=memcut&theme=dark${currentActiveOrg?.id ? `&orgId=${encodeURIComponent(currentActiveOrg.id)}` : ''}${activeWorkspaceKey ? `&workspaceId=${encodeURIComponent(activeWorkspaceKey)}` : ''}`}
+                        title="Plasticin AI Chat"
+                        allow="camera; microphone; display-capture; autoplay; clipboard-write"
+                        style={{ flex: 1, width: '100%', height: '100%', border: 'none', display: 'block' }}
+                    />
+                </aside>
+            )}
         </div>
     );
 };
