@@ -1,6 +1,22 @@
 {
   "rewrites": [
     {
+      "source": "/api/auth/login",
+      "destination": "/api/auth?action=login"
+    },
+    {
+      "source": "/api/auth/me",
+      "destination": "/api/auth?action=me"
+    },
+    {
+      "source": "/api/auth/logout",
+      "destination": "/api/auth?action=logout"
+    },
+    {
+      "source": "/auth/callback",
+      "destination": "/api/auth?action=callback"
+    },
+    {
       "source": "/((?!api/|assets/|.*\\.(?:js|mjs|css|map|png|jpg|jpeg|webp|svg|ico|woff|woff2|json|txt|xml|webmanifest)$).*)",
       "destination": "/index.html"
     }

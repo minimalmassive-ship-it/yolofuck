@@ -1,8 +1,7 @@
 /**
  * plasticinSso.ts — Memcut
- * Standard OAuth 2.1 (RFC 7636 PKCE S256) & OpenID Connect Central Client
- * Connects Memcut to Central Plasticin IdP (https://plasticin.com).
- * Strictly NO purple/pink colors.
+ * Unified OAuth 2.1 BFF Client for Central Plasticin ID (https://plasticin.com).
+ * Tokens and PKCE flows live strictly in HttpOnly server cookies; only short-lived access tokens exist in memory.
  */
 
 export interface PlasticinSsoInitOptions {
@@ -10,6 +9,7 @@ export interface PlasticinSsoInitOptions {
     mode?: 'signin' | 'signup';
     prompt?: 'none' | 'login' | 'consent';
     redirectUri?: string;
+    next?: string;
 }
 
 export interface PlasticinUserClaims {
@@ -33,9 +33,15 @@ export interface PlasticinTokenResponse {
 }
 
 const PLASTICIN_BASE_URL = 'https://plasticin.com';
-const CLIENT_ID = 'memcut-web';
+const MEMCUT_AUTH_BROADCAST_CHANNEL = 'memcut-oidc-auth';
+const ALLOWED_PLASTICIN_ISSUERS = new Set(['https://plasticin.com', 'https://id.plasticin.com']);
+const ALLOWED_MEMCUT_AUDIENCES = new Set(['memcut-web', 'https://api.memcut.com']);
 
-function readStoredValue(key: string): string | null {
+let inMemoryAccessToken: string | null = null;
+let inMemoryUserClaims: PlasticinUserClaims | null = null;
+let inFlightSessionSync: Promise<string | null> | null = null;
+
+function readLegacyStoredValue(key: string): string | null {
     if (typeof window === 'undefined') return null;
     try {
         return sessionStorage.getItem(key) || localStorage.getItem(key);
@@ -44,28 +50,43 @@ function readStoredValue(key: string): string | null {
     }
 }
 
-function writeStoredValue(key: string, value: string): void {
+function purgeLegacyClientTokens(): void {
     if (typeof window === 'undefined') return;
-    try {
-        sessionStorage.setItem(key, value);
-    } catch {}
-    try {
-        localStorage.setItem(key, value);
-    } catch {}
+    const legacyTokenKeys = [
+        'plasticin_oidc_access_token',
+        'plasticin_oidc_refresh_token',
+        'plasticin_sso_state',
+        'plasticin_sso_nonce',
+        'plasticin_sso_verifier',
+        'plasticin_sso_redirect_uri',
+        'plasticin-auth-token',
+        'memcut-auth-token',
+        'yolofuck-auth-token',
+    ];
+    for (const key of legacyTokenKeys) {
+        try { sessionStorage.removeItem(key); } catch {}
+        try { localStorage.removeItem(key); } catch {}
+    }
+    for (const storage of [sessionStorage, localStorage]) {
+        try {
+            Object.keys(storage)
+                .filter((k) => k.startsWith('plasticin_flow_'))
+                .forEach((k) => storage.removeItem(k));
+        } catch {}
+    }
 }
 
 export function clearPlasticinOidcSession(): void {
+    inMemoryAccessToken = null;
+    inMemoryUserClaims = null;
     if (typeof window === 'undefined') return;
+
+    purgeLegacyClientTokens();
     const keys = [
-        'plasticin_oidc_access_token',
-        'plasticin_oidc_refresh_token',
         'plasticin_sso_user',
         'plasticin_last_account',
         'memcut_local_owner_id',
         'yolofuck_local_owner_id',
-        'plasticin-auth-token',
-        'memcut-auth-token',
-        'yolofuck-auth-token',
         'memcut_organizations',
         'memcut_active_org_id',
         'memcut_active_org_name',
@@ -98,8 +119,22 @@ function parseJwtHeaderAlg(jwt: string): string | null {
     }
 }
 
-const ALLOWED_PLASTICIN_ISSUERS = new Set(['https://plasticin.com', 'https://id.plasticin.com']);
-const ALLOWED_MEMCUT_AUDIENCES = new Set(['memcut-web', 'https://api.memcut.com']);
+function parseJwtPayload<T>(jwt: string): T {
+    const parts = jwt.split('.');
+    if (parts.length !== 3) {
+        throw new Error('Invalid JWT format');
+    }
+    let base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    while (base64.length % 4) {
+        base64 += '=';
+    }
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+    }
+    return JSON.parse(new TextDecoder().decode(bytes)) as T;
+}
 
 function isTokenUsableForThirdPartyAuth(token: string | null, leewaySeconds = 60): token is string {
     if (!token || typeof token !== 'string') return false;
@@ -135,91 +170,148 @@ function isTokenUsableForThirdPartyAuth(token: string | null, leewaySeconds = 60
     }
 }
 
-let inFlightTokenRefresh: Promise<string | null> | null = null;
+function persistDisplaySessionHints(user: PlasticinUserClaims): void {
+    inMemoryUserClaims = user;
+    if (typeof window === 'undefined') return;
+    try {
+        localStorage.setItem('plasticin_sso_user', JSON.stringify(user));
+        const cleanUser = (user.preferred_username || user.email.split('@')[0] || 'user').replace(/^@+/, '');
+        localStorage.setItem(
+            'plasticin_last_account',
+            JSON.stringify({
+                username: `@${cleanUser}`,
+                cleanUsername: cleanUser,
+                email: user.email.toLowerCase(),
+                displayName: user.name || cleanUser,
+                avatarUrl: user.picture || user.avatar_url || 'https://plasticin.com/default-avatar.png',
+                hasPassword: true,
+            })
+        );
+        localStorage.setItem('memcut_local_owner_id', user.sub);
+    } catch {}
+}
+
+function broadcastAuthEvent(type: 'SIGNED_IN' | 'SIGNED_OUT'): void {
+    if (typeof window === 'undefined') return;
+    try {
+        if (typeof BroadcastChannel !== 'undefined') {
+            const bc = new BroadcastChannel(MEMCUT_AUTH_BROADCAST_CHANNEL);
+            bc.postMessage({ type });
+            bc.close();
+        }
+    } catch {}
+}
 
 /**
- * Returns a valid, unexpired ES256 Plasticin OIDC access token for Supabase Third-Party Auth & API calls.
- * Coordinates refresh across tabs via Web Locks API to prevent rotating refresh-token race conditions.
+ * Synchronizes the in-memory ES256 access token from the server HttpOnly session cookie,
+ * performing a transparent one-time migration for any pre-BFF legacy refresh token in localStorage.
  */
-export async function getValidPlasticinOidcToken(): Promise<string | null> {
+export async function syncPlasticinSessionFromServer(forceServerCheck = false): Promise<string | null> {
     if (typeof window === 'undefined') return null;
 
-    const currentToken = readStoredValue('plasticin_oidc_access_token');
-    if (isTokenUsableForThirdPartyAuth(currentToken, 60)) {
-        return currentToken.trim();
+    if (!forceServerCheck && isTokenUsableForThirdPartyAuth(inMemoryAccessToken, 60)) {
+        return inMemoryAccessToken.trim();
     }
 
-    const initialRefreshToken = readStoredValue('plasticin_oidc_refresh_token');
-    if (!initialRefreshToken || !initialRefreshToken.trim()) {
-        return null;
+    if (inFlightSessionSync) {
+        return inFlightSessionSync;
     }
 
-    if (inFlightTokenRefresh) {
-        return inFlightTokenRefresh;
-    }
-
-    const executeRefresh = async (): Promise<string | null> => {
-        // Re-check after acquiring cross-tab lock in case another tab already refreshed
-        const alreadyFresh = readStoredValue('plasticin_oidc_access_token');
-        if (isTokenUsableForThirdPartyAuth(alreadyFresh, 60)) {
-            return alreadyFresh.trim();
+    const executeSync = async (): Promise<string | null> => {
+        if (!forceServerCheck && isTokenUsableForThirdPartyAuth(inMemoryAccessToken, 60)) {
+            return inMemoryAccessToken.trim();
         }
-        const refreshToken = readStoredValue('plasticin_oidc_refresh_token');
-        if (!refreshToken || !refreshToken.trim()) {
-            return null;
-        }
+
+        const prevSub = inMemoryUserClaims?.sub || null;
         try {
-            const response = await fetch(`${PLASTICIN_BASE_URL}/api/oauth/token`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    grant_type: 'refresh_token',
-                    client_id: CLIENT_ID,
-                    refresh_token: refreshToken.trim(),
-                }),
+            const res = await fetch('/api/auth/me', {
+                method: 'GET',
+                credentials: 'include',
+                cache: 'no-store',
             });
 
-            if (!response.ok) {
-                if (response.status === 400 || response.status === 401) {
-                    clearPlasticinOidcSession();
+            if (res.ok) {
+                const body = (await res.json()) as {
+                    authenticated?: boolean;
+                    accessToken?: string;
+                    user?: PlasticinUserClaims | null;
+                };
+                if (body.authenticated && isTokenUsableForThirdPartyAuth(body.accessToken ?? null, 5)) {
+                    const fresh = body.accessToken!.trim();
+                    inMemoryAccessToken = fresh;
+                    purgeLegacyClientTokens();
+                    if (body.user?.sub && body.user?.email) {
+                        persistDisplaySessionHints(body.user);
+                    }
+                    if (body.user?.sub && body.user.sub !== prevSub) {
+                        try {
+                            window.dispatchEvent(new Event('plasticin_oidc_session_changed'));
+                        } catch {}
+                    }
+                    return fresh;
                 }
-                return null;
             }
 
-            const data = (await response.json()) as Partial<PlasticinTokenResponse>;
-            if (typeof data.access_token === 'string' && isTokenUsableForThirdPartyAuth(data.access_token, 10)) {
-                writeStoredValue('plasticin_oidc_access_token', data.access_token.trim());
-            } else {
-                return null;
-            }
-            if (typeof data.refresh_token === 'string' && data.refresh_token.trim()) {
-                writeStoredValue('plasticin_oidc_refresh_token', data.refresh_token.trim());
-            }
-            if (typeof data.id_token === 'string' && data.id_token.trim()) {
-                try {
-                    const userClaims = parseJwtPayload<PlasticinUserClaims>(data.id_token.trim());
-                    if (userClaims?.sub) {
-                        localStorage.setItem('plasticin_sso_user', JSON.stringify(userClaims));
+            // One-time seamless migration if browser still holds a pre-BFF legacy refresh token
+            const legacyRefresh = readLegacyStoredValue('plasticin_oidc_refresh_token')?.trim();
+            if (legacyRefresh && legacyRefresh.startsWith('plst_rt_')) {
+                const migRes = await fetch('/api/auth/me', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    credentials: 'include',
+                    cache: 'no-store',
+                    body: JSON.stringify({ legacyRefreshToken: legacyRefresh }),
+                });
+                purgeLegacyClientTokens();
+                if (migRes.ok) {
+                    const migBody = (await migRes.json()) as {
+                        authenticated?: boolean;
+                        accessToken?: string;
+                        user?: PlasticinUserClaims | null;
+                    };
+                    if (migBody.authenticated && isTokenUsableForThirdPartyAuth(migBody.accessToken ?? null, 5)) {
+                        const fresh = migBody.accessToken!.trim();
+                        inMemoryAccessToken = fresh;
+                        if (migBody.user?.sub && migBody.user?.email) {
+                            persistDisplaySessionHints(migBody.user);
+                        }
+                        window.dispatchEvent(new Event('plasticin_oidc_session_changed'));
+                        return fresh;
                     }
-                } catch {}
+                }
+            } else {
+                purgeLegacyClientTokens();
             }
-            return data.access_token.trim();
+
+            inMemoryAccessToken = null;
+            inMemoryUserClaims = null;
+            if (prevSub) {
+                clearPlasticinOidcSession();
+            }
+            return null;
         } catch {
+            if (isTokenUsableForThirdPartyAuth(inMemoryAccessToken, 5)) {
+                return inMemoryAccessToken.trim();
+            }
             return null;
         }
     };
 
-    inFlightTokenRefresh = (async (): Promise<string | null> => {
+    inFlightSessionSync = (async () => {
         const navLocks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
         if (navLocks && typeof navLocks.request === 'function') {
-            return navLocks.request('memcut_oidc_refresh', () => executeRefresh());
+            return navLocks.request('memcut_oidc_refresh', () => executeSync());
         }
-        return executeRefresh();
+        return executeSync();
     })().finally(() => {
-        inFlightTokenRefresh = null;
+        inFlightSessionSync = null;
     });
 
-    return inFlightTokenRefresh;
+    return inFlightSessionSync;
+}
+
+export async function getValidPlasticinOidcToken(): Promise<string | null> {
+    return syncPlasticinSessionFromServer(false);
 }
 
 export async function fetchPlasticinUserInfo(explicitToken?: string | null): Promise<PlasticinUserClaims | null> {
@@ -231,340 +323,130 @@ export async function fetchPlasticinUserInfo(explicitToken?: string | null): Pro
             credentials: 'omit',
             cache: 'no-store',
         });
-        if (!res.ok) return null;
+        if (!res.ok) return inMemoryUserClaims;
         const info = (await res.json()) as Partial<PlasticinUserClaims>;
-        if (!info?.sub || !info?.email) return null;
-        return info as PlasticinUserClaims;
+        if (!info?.sub || !info?.email) return inMemoryUserClaims;
+        const merged = info as PlasticinUserClaims;
+        persistDisplaySessionHints(merged);
+        return merged;
     } catch {
-        return null;
+        return inMemoryUserClaims;
     }
+}
+
+export function subscribePlasticinSessionSync(onSessionUpdated: () => void): () => void {
+    if (typeof window === 'undefined') {
+        return () => {};
+    }
+
+    let lastResumeCheckAt = 0;
+
+    const triggerResumeSync = (force = false) => {
+        const now = Date.now();
+        if (!force && inMemoryAccessToken && now - lastResumeCheckAt < 2_500) {
+            return;
+        }
+        lastResumeCheckAt = now;
+        const hadToken = Boolean(inMemoryAccessToken);
+        const hadSub = inMemoryUserClaims?.sub || null;
+        syncPlasticinSessionFromServer(force)
+            .then((nextToken) => {
+                const nextSub = inMemoryUserClaims?.sub || null;
+                if (Boolean(nextToken) !== hadToken || nextSub !== hadSub) {
+                    onSessionUpdated();
+                }
+            })
+            .catch(() => {});
+    };
+
+    const onVisibility = () => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+            triggerResumeSync(!inMemoryAccessToken);
+        }
+    };
+    const onFocus = () => triggerResumeSync(!inMemoryAccessToken);
+    const onPageShow = () => triggerResumeSync(true);
+    const onSessionEvent = () => onSessionUpdated();
+
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('pageshow', onPageShow);
+    window.addEventListener('plasticin_oidc_session_changed', onSessionEvent);
+
+    let bc: BroadcastChannel | null = null;
+    try {
+        if (typeof BroadcastChannel !== 'undefined') {
+            bc = new BroadcastChannel(MEMCUT_AUTH_BROADCAST_CHANNEL);
+            bc.onmessage = (event) => {
+                const msgType = event?.data?.type;
+                if (msgType === 'SIGNED_OUT') {
+                    clearPlasticinOidcSession();
+                    onSessionUpdated();
+                } else if (msgType === 'SIGNED_IN') {
+                    triggerResumeSync(true);
+                }
+            };
+        }
+    } catch {
+        bc = null;
+    }
+
+    return () => {
+        document.removeEventListener('visibilitychange', onVisibility);
+        window.removeEventListener('focus', onFocus);
+        window.removeEventListener('pageshow', onPageShow);
+        window.removeEventListener('plasticin_oidc_session_changed', onSessionEvent);
+        if (bc) {
+            try { bc.close(); } catch {}
+        }
+    };
 }
 
 export async function revokePlasticinOidcSession(): Promise<void> {
-    const refreshToken = readStoredValue('plasticin_oidc_refresh_token');
-    const accessToken = readStoredValue('plasticin_oidc_access_token');
-    const revokeCalls: Array<Promise<unknown>> = [];
-    if (refreshToken) {
-        revokeCalls.push(
-            fetch(`${PLASTICIN_BASE_URL}/api/oauth/revoke`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                credentials: 'omit',
-                body: JSON.stringify({
-                    client_id: CLIENT_ID,
-                    token: refreshToken,
-                    token_type_hint: 'refresh_token',
-                }),
-            }).catch(() => {})
-        );
+    try {
+        await fetch('/api/auth/logout', {
+            method: 'POST',
+            credentials: 'include',
+        });
+    } catch {
+        // Ignore network errors while completing local sign-out
     }
-    if (accessToken) {
-        revokeCalls.push(
-            fetch(`${PLASTICIN_BASE_URL}/api/oauth/revoke`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                credentials: 'omit',
-                body: JSON.stringify({
-                    client_id: CLIENT_ID,
-                    token: accessToken,
-                    token_type_hint: 'access_token',
-                }),
-            }).catch(() => {})
-        );
-    }
-    await Promise.all(revokeCalls);
+    broadcastAuthEvent('SIGNED_OUT');
     clearPlasticinOidcSession();
 }
 
-// Generate cryptographically secure random string
-function generateRandomString(length: number): string {
-    const charset = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~';
-    const array = new Uint8Array(length);
-    window.crypto.getRandomValues(array);
-    return Array.from(array, (byte) => charset[byte % charset.length]).join('');
-}
-
-// Generate S256 PKCE Code Challenge
-async function generateCodeChallenge(verifier: string): Promise<string> {
-    const encoder = new TextEncoder();
-    const data = encoder.encode(verifier);
-    const digest = await window.crypto.subtle.digest('SHA-256', data);
-    return btoa(String.fromCharCode(...new Uint8Array(digest)))
-        .replace(/\+/g, '-')
-        .replace(/\//g, '_')
-        .replace(/=+$/, '');
-}
-
-// Parse JWT Payload safely with UTF-8 decoding
-function parseJwtPayload<T>(jwt: string): T {
-    const parts = jwt.split('.');
-    if (parts.length !== 3) {
-        throw new Error('Invalid JWT format');
-    }
-    let base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-    while (base64.length % 4) {
-        base64 += '=';
-    }
-    const binary = atob(base64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i += 1) {
-        bytes[i] = binary.charCodeAt(i);
-    }
-    return JSON.parse(new TextDecoder().decode(bytes));
-}
-
-let inFlightExchange: Promise<{
-    tokens: PlasticinTokenResponse;
-    user: PlasticinUserClaims;
-}> | null = null;
-let lastExchangedCode: string | null = null;
-let lastExchangeResult: {
-    tokens: PlasticinTokenResponse;
-    user: PlasticinUserClaims;
-} | null = null;
-
 /**
- * Initiates the central Plasticin ID OAuth 2.1 PKCE redirect.
- * Directs user to https://plasticin.com/auth with requesting client credentials.
+ * Initiates the central Plasticin ID OAuth 2.1 PKCE redirect via the server BFF endpoint.
  */
 export async function initiatePlasticinSso(options: PlasticinSsoInitOptions = {}): Promise<void> {
     if (typeof window === 'undefined') return;
 
-    const redirectUri = options.redirectUri || `${window.location.origin}/auth/callback`;
-    const state = crypto.randomUUID();
-    const nonce = crypto.randomUUID();
-    const verifier = generateRandomString(64);
+    const loginUrl = new URL('/api/auth/login', window.location.origin);
+    loginUrl.searchParams.set('mode', options.mode === 'signup' ? 'signup' : 'signin');
 
-    const flowData = JSON.stringify({
-        state,
-        nonce,
-        verifier,
-        redirectUri,
-        timestamp: Date.now()
-    });
-
-    try {
-        // Multi-state cache: store keyed by state in sessionStorage (with localStorage mirror for cross-tab redirect recovery)
-        sessionStorage.setItem(`plasticin_flow_${state}`, flowData);
-        sessionStorage.setItem('plasticin_sso_state', state);
-        sessionStorage.setItem('plasticin_sso_nonce', nonce);
-        sessionStorage.setItem('plasticin_sso_verifier', verifier);
-        sessionStorage.setItem('plasticin_sso_redirect_uri', redirectUri);
-
-        localStorage.setItem(`plasticin_flow_${state}`, flowData);
-        localStorage.setItem('plasticin_sso_state', state);
-        localStorage.setItem('plasticin_sso_nonce', nonce);
-        localStorage.setItem('plasticin_sso_verifier', verifier);
-        localStorage.setItem('plasticin_sso_redirect_uri', redirectUri);
-
-        // Prune expired flows older than 15 minutes from both storages
-        for (const storage of [sessionStorage, localStorage]) {
-            Object.keys(storage).forEach((key) => {
-                if (key.startsWith('plasticin_flow_')) {
-                    try {
-                        const parsed = JSON.parse(storage.getItem(key) || '{}');
-                        if (Date.now() - (parsed.timestamp || 0) > 15 * 60 * 1000) {
-                            storage.removeItem(key);
-                        }
-                    } catch {
-                        storage.removeItem(key);
-                    }
-                }
-            });
-        }
-    } catch {}
-
-    const challenge = await generateCodeChallenge(verifier);
-
-    const authUrl = new URL(`${PLASTICIN_BASE_URL}/api/oauth/authorize`);
-    authUrl.searchParams.set('client_id', CLIENT_ID);
-    authUrl.searchParams.set('redirect_uri', redirectUri);
-    authUrl.searchParams.set('response_type', 'code');
-    authUrl.searchParams.set('code_challenge', challenge);
-    authUrl.searchParams.set('code_challenge_method', 'S256');
-    authUrl.searchParams.set('state', state);
-    authUrl.searchParams.set('nonce', nonce);
-    authUrl.searchParams.set('scope', 'openid profile email offline_access');
-
-    if (options.email) {
-        const cleanEmail = options.email.trim();
-        authUrl.searchParams.set('email', cleanEmail);
-        authUrl.searchParams.set('identifier', cleanEmail);
-        authUrl.searchParams.set('login_hint', cleanEmail);
+    const rawNext = options.next || '/journal';
+    if (rawNext.startsWith('/') && !rawNext.startsWith('//')) {
+        loginUrl.searchParams.set('next', rawNext);
     }
-    if (options.mode) {
-        authUrl.searchParams.set('mode', options.mode);
+
+    if (options.email && options.email.trim()) {
+        loginUrl.searchParams.set('login_hint', options.email.trim());
     }
     if (options.prompt) {
-        authUrl.searchParams.set('prompt', options.prompt);
+        loginUrl.searchParams.set('prompt', options.prompt);
     }
 
-    window.location.href = authUrl.toString();
+    window.location.href = loginUrl.toString();
 }
 
 /**
- * Handles the returning OAuth 2.1 callback on /auth/callback.
- * Exchanges the authorization code for tokens and user claims.
+ * Fallback SPA handler when /auth/callback is visited without hitting the server rewrite directly.
  */
-export async function handlePlasticinCallback(): Promise<{
-    tokens: PlasticinTokenResponse;
-    user: PlasticinUserClaims;
-}> {
-    if (typeof window === 'undefined') {
-        throw new Error('Callback handler must be executed in a browser environment.');
+export async function handlePlasticinCallback(): Promise<{ user: PlasticinUserClaims }> {
+    const token = await syncPlasticinSessionFromServer(true);
+    if (!token || !inMemoryUserClaims) {
+        throw new Error('Authentication session could not be verified. Please sign in with Plasticin.');
     }
-
-    const urlParams = new URLSearchParams(window.location.search);
-    const code = urlParams.get('code');
-    const returnedState = urlParams.get('state');
-    const error = urlParams.get('error');
-    const errorDescription = urlParams.get('error_description');
-
-    // Immediately strip sensitive OAuth query params from browser URL/history
-    try {
-        window.history.replaceState({}, '', window.location.pathname);
-    } catch {}
-
-    if (error) {
-        throw new Error(errorDescription || `OAuth authorization failed: ${error}`);
-    }
-
-    if (!code) {
-        throw new Error('Missing authorization code in callback.');
-    }
-
-    // Return cached exchange if React remounts on callback
-    if (lastExchangedCode === code && lastExchangeResult) {
-        return lastExchangeResult;
-    }
-
-    // Return in-flight exchange to prevent duplicate token redemption
-    if (inFlightExchange) {
-        return inFlightExchange;
-    }
-
-    inFlightExchange = (async () => {
-        let verifier: string | null = null;
-        let expectedNonce: string | null = null;
-        let storedRedirectUri: string = `${window.location.origin}/auth/callback`;
-
-        // Strict CSRF state verification: returnedState MUST be present and match a non-expired initiated flow
-        if (!returnedState) {
-            throw new Error('Missing CSRF state parameter in callback response.');
-        }
-
-        const rawFlow = sessionStorage.getItem(`plasticin_flow_${returnedState}`) ||
-                        localStorage.getItem(`plasticin_flow_${returnedState}`);
-        if (rawFlow) {
-            try {
-                const parsed = JSON.parse(rawFlow);
-                const isFresh = !parsed?.timestamp || Date.now() - Number(parsed.timestamp) <= 15 * 60 * 1000;
-                if (isFresh && parsed?.state === returnedState && parsed?.verifier) {
-                    verifier = parsed.verifier;
-                    expectedNonce = typeof parsed.nonce === 'string' ? parsed.nonce : null;
-                    storedRedirectUri = parsed.redirectUri || storedRedirectUri;
-                }
-            } catch {}
-        }
-
-        if (!verifier) {
-            const fallbackState = sessionStorage.getItem('plasticin_sso_state') || localStorage.getItem('plasticin_sso_state');
-            if (fallbackState === returnedState) {
-                verifier = sessionStorage.getItem('plasticin_sso_verifier') || localStorage.getItem('plasticin_sso_verifier');
-                expectedNonce = sessionStorage.getItem('plasticin_sso_nonce') || localStorage.getItem('plasticin_sso_nonce');
-                storedRedirectUri = sessionStorage.getItem('plasticin_sso_redirect_uri') || localStorage.getItem('plasticin_sso_redirect_uri') || storedRedirectUri;
-            }
-        }
-
-        if (!verifier) {
-            throw new Error('CSRF state verification failed. Authentication response was not recognized.');
-        }
-
-        // Exchange authorization code for tokens via Plasticin Token Endpoint
-        const response = await fetch(`${PLASTICIN_BASE_URL}/api/oauth/token`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-                grant_type: 'authorization_code',
-                client_id: CLIENT_ID,
-                code,
-                redirect_uri: storedRedirectUri,
-                code_verifier: verifier,
-            }),
-        });
-
-        // Clean up redeemed flow data
-        try {
-            if (returnedState) {
-                sessionStorage.removeItem(`plasticin_flow_${returnedState}`);
-                localStorage.removeItem(`plasticin_flow_${returnedState}`);
-            }
-            for (const k of ['plasticin_sso_state', 'plasticin_sso_nonce', 'plasticin_sso_verifier', 'plasticin_sso_redirect_uri']) {
-                sessionStorage.removeItem(k);
-                localStorage.removeItem(k);
-            }
-        } catch {}
-
-        if (!response.ok) {
-            const errJson = await response.json().catch(() => ({}));
-            throw new Error(errJson.error_description || 'Failed to exchange authorization code for tokens.');
-        }
-
-        const tokens: PlasticinTokenResponse = await response.json();
-        if (!isTokenUsableForThirdPartyAuth(tokens.access_token, 10)) {
-            throw new Error('Received invalid or non-ES256 access token from Plasticin.');
-        }
-        const accessClaims = parseJwtPayload<{ sub?: string }>(tokens.access_token);
-        const user = parseJwtPayload<PlasticinUserClaims & { iss?: string; aud?: string; exp?: number; nonce?: string }>(tokens.id_token);
-
-        if (parseJwtHeaderAlg(tokens.id_token) !== 'ES256') {
-            throw new Error('Received non-ES256 ID token from Plasticin.');
-        }
-        if (!user?.sub || user.sub !== accessClaims?.sub) {
-            throw new Error('OIDC token subject mismatch.');
-        }
-        if (!user.iss || !ALLOWED_PLASTICIN_ISSUERS.has(user.iss) || user.aud !== CLIENT_ID) {
-            throw new Error('OIDC ID token issuer or audience mismatch.');
-        }
-        if (expectedNonce && user.nonce && user.nonce !== expectedNonce) {
-            throw new Error('OIDC nonce verification failed.');
-        }
-
-        writeStoredValue('plasticin_oidc_access_token', tokens.access_token.trim());
-        if (tokens.refresh_token) {
-            writeStoredValue('plasticin_oidc_refresh_token', tokens.refresh_token.trim());
-        }
-        try {
-            if (user) {
-                localStorage.setItem('plasticin_sso_user', JSON.stringify(user));
-            }
-        } catch {}
-
-        // Save non-sensitive recognized account hint for UI convenience
-        const cleanUser = user.preferred_username || user.email.split('@')[0];
-        const accountData = {
-            username: cleanUser.startsWith('@') ? cleanUser : `@${cleanUser}`,
-            cleanUsername: cleanUser.replace(/^@+/, ''),
-            email: user.email.toLowerCase(),
-            displayName: user.name || cleanUser.replace(/^@+/, ''),
-            avatarUrl: user.picture || 'https://plasticin.com/default-avatar.png',
-            hasPassword: true,
-        };
-        try {
-            localStorage.setItem('plasticin_last_account', JSON.stringify(accountData));
-            localStorage.setItem('memcut_local_owner_id', user.sub);
-            window.dispatchEvent(new Event('plasticin_oidc_session_changed'));
-        } catch {}
-
-        const result = { tokens, user };
-        lastExchangedCode = code;
-        lastExchangeResult = result;
-        return result;
-    })().finally(() => {
-        inFlightExchange = null;
-    });
-
-    return inFlightExchange;
+    broadcastAuthEvent('SIGNED_IN');
+    return { user: inMemoryUserClaims };
 }

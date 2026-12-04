@@ -4,7 +4,7 @@
  * Strictly NO purple/violet hues.
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { ObfuscatedEmail } from '../components/legal/ObfuscatedEmail';
@@ -19,12 +19,15 @@ interface LandingPageProps {
 
 export const LandingPage: React.FC<LandingPageProps> = ({ initialAuthMode }) => {
     const {
+        user,
+        loading,
         authModalOpen,
         authModalMode,
         authModalPrefill,
         openAuthModal,
         closeAuthModal,
     } = useAuth();
+    const startedAuthRef = useRef(false);
 
     // PWA Install Prompt State
     const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
@@ -41,10 +44,11 @@ export const LandingPage: React.FC<LandingPageProps> = ({ initialAuthMode }) => 
     const [dismissActiveSession, setDismissActiveSession] = useState(false);
 
     useEffect(() => {
-        if (initialAuthMode) {
-            initiatePlasticinSso({ mode: initialAuthMode });
-        }
-    }, [initialAuthMode]);
+        if (!initialAuthMode || loading || user) return;
+        if (startedAuthRef.current) return;
+        startedAuthRef.current = true;
+        initiatePlasticinSso({ mode: initialAuthMode });
+    }, [initialAuthMode, loading, user]);
 
     useEffect(() => {
         const handleBeforeInstall = (e: any) => {

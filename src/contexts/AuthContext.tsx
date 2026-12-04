@@ -12,6 +12,7 @@ import {
     fetchPlasticinUserInfo,
     getValidPlasticinOidcToken,
     revokePlasticinOidcSession,
+    subscribePlasticinSessionSync,
 } from '../lib/plasticinSso';
 import {
     PlatformPlasticinOrgId,
@@ -461,16 +462,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
         hydrateOidcSession();
 
-        const onSessionChanged = () => {
+        const unsubscribeSessionSync = subscribePlasticinSessionSync(() => {
             if (isActive) {
                 hydrateOidcSession();
             }
-        };
-        window.addEventListener('plasticin_oidc_session_changed', onSessionChanged);
+        });
 
         return () => {
             isActive = false;
-            window.removeEventListener('plasticin_oidc_session_changed', onSessionChanged);
+            unsubscribeSessionSync();
         };
     }, [fetchProfile]);
 

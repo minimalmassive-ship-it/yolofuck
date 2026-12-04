@@ -1,5 +1,6 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { Loader2 } from 'lucide-react';
+import { useAuth } from '../contexts/AuthContext';
 import { initiatePlasticinSso } from '../lib/plasticinSso';
 
 export interface PlasticinAppBranding {
@@ -38,15 +39,27 @@ export const PlasticinUniversalAuthScreen: React.FC<PlasticinUniversalAuthScreen
     initialIdentifier,
     branding = DEFAULT_MEMCUT_BRANDING,
 }) => {
+    const { user } = useAuth();
+    const startedRef = useRef(false);
+
     useEffect(() => {
-        if (!isOpen) return;
+        if (isOpen && user) {
+            onClose();
+            return;
+        }
+        if (!isOpen) {
+            startedRef.current = false;
+            return;
+        }
+        if (startedRef.current) return;
+        startedRef.current = true;
         initiatePlasticinSso({
             mode: initialMode === 'signup' ? 'signup' : 'signin',
             email: initialIdentifier?.includes('@') ? initialIdentifier : undefined,
         });
-    }, [isOpen, initialMode, initialIdentifier]);
+    }, [isOpen, user, onClose, initialMode, initialIdentifier]);
 
-    if (!isOpen) return null;
+    if (!isOpen || user) return null;
 
     return (
         <div
