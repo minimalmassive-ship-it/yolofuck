@@ -7,7 +7,7 @@
 export interface PlasticinSsoInitOptions {
     email?: string;
     mode?: 'signin' | 'signup';
-    prompt?: 'none' | 'login' | 'consent';
+    prompt?: 'none' | 'login' | 'consent' | 'select_account';
     redirectUri?: string;
     next?: string;
 }
@@ -206,25 +206,34 @@ function broadcastAuthEvent(type: 'SIGNED_IN' | 'SIGNED_OUT'): void {
  * Synchronizes the in-memory ES256 access token from the server HttpOnly session cookie,
  * performing a transparent one-time migration for any pre-BFF legacy refresh token in localStorage.
  */
-export async function syncPlasticinSessionFromServer(forceServerCheck = false): Promise<string | null> {
+let initialSloChecked = false;
+
+export async function syncPlasticinSessionFromServer(forceServerCheck = false, checkSlo = false): Promise<string | null> {
     if (typeof window === 'undefined') return null;
 
-    if (!forceServerCheck && isTokenUsableForThirdPartyAuth(inMemoryAccessToken, 60)) {
+    const mustVerifySlo = checkSlo || !initialSloChecked;
+    if (!forceServerCheck && !mustVerifySlo && isTokenUsableForThirdPartyAuth(inMemoryAccessToken, 60)) {
         return inMemoryAccessToken.trim();
     }
 
-    if (inFlightSessionSync) {
+    if (inFlightSessionSync && !forceServerCheck && !checkSlo) {
         return inFlightSessionSync;
     }
 
     const executeSync = async (): Promise<string | null> => {
-        if (!forceServerCheck && isTokenUsableForThirdPartyAuth(inMemoryAccessToken, 60)) {
+        if (!forceServerCheck && !mustVerifySlo && isTokenUsableForThirdPartyAuth(inMemoryAccessToken, 60)) {
             return inMemoryAccessToken.trim();
         }
+        initialSloChecked = true;
 
         const prevSub = inMemoryUserClaims?.sub || null;
         try {
-            const res = await fetch('/api/auth/me', {
+            const endpoint = forceServerCheck
+                ? '/api/auth/me?force_refresh=1'
+                : mustVerifySlo
+                ? '/api/auth/me?check_slo=1'
+                : '/api/auth/me';
+            const res = await fetch(endpoint, {
                 method: 'GET',
                 credentials: 'include',
                 cache: 'no-store',
@@ -341,15 +350,15 @@ export function subscribePlasticinSessionSync(onSessionUpdated: () => void): () 
 
     let lastResumeCheckAt = 0;
 
-    const triggerResumeSync = (force = false) => {
+    const triggerResumeSync = (force = false, checkSlo = false) => {
         const now = Date.now();
-        if (!force && inMemoryAccessToken && now - lastResumeCheckAt < 2_500) {
+        if (!force && inMemoryAccessToken && now - lastResumeCheckAt < 5_000) {
             return;
         }
         lastResumeCheckAt = now;
         const hadToken = Boolean(inMemoryAccessToken);
         const hadSub = inMemoryUserClaims?.sub || null;
-        syncPlasticinSessionFromServer(force)
+        syncPlasticinSessionFromServer(force, checkSlo)
             .then((nextToken) => {
                 const nextSub = inMemoryUserClaims?.sub || null;
                 if (Boolean(nextToken) !== hadToken || nextSub !== hadSub) {
@@ -361,11 +370,11 @@ export function subscribePlasticinSessionSync(onSessionUpdated: () => void): () 
 
     const onVisibility = () => {
         if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-            triggerResumeSync(!inMemoryAccessToken);
+            triggerResumeSync(!inMemoryAccessToken, true);
         }
     };
-    const onFocus = () => triggerResumeSync(!inMemoryAccessToken);
-    const onPageShow = () => triggerResumeSync(true);
+    const onFocus = () => triggerResumeSync(!inMemoryAccessToken, true);
+    const onPageShow = () => triggerResumeSync(true, true);
     const onSessionEvent = () => onSessionUpdated();
 
     document.addEventListener('visibilitychange', onVisibility);
@@ -402,17 +411,34 @@ export function subscribePlasticinSessionSync(onSessionUpdated: () => void): () 
     };
 }
 
-export async function revokePlasticinOidcSession(): Promise<void> {
+export async function revokePlasticinOidcSession(options?: {
+    redirect?: boolean;
+}): Promise<string | null> {
+    let logoutRedirectUrl: string | null = null;
+    if (typeof window !== 'undefined') {
+        const fallbackPostLogout = `${window.location.origin}/?logged_out=1`;
+        logoutRedirectUrl = `${PLASTICIN_BASE_URL}/api/oauth/logout?client_id=memcut-web&post_logout_redirect_uri=${encodeURIComponent(fallbackPostLogout)}`;
+    }
+
     try {
-        await fetch('/api/auth/logout', {
+        const res = await fetch('/api/auth/logout', {
             method: 'POST',
             credentials: 'include',
+            keepalive: true,
         });
+        const body = (await res.json().catch(() => null)) as { logoutRedirectUrl?: string } | null;
+        if (body?.logoutRedirectUrl && body.logoutRedirectUrl.startsWith('https://plasticin.com/api/oauth/logout')) {
+            logoutRedirectUrl = body.logoutRedirectUrl;
+        }
     } catch {
         // Ignore network errors while completing local sign-out
     }
     broadcastAuthEvent('SIGNED_OUT');
     clearPlasticinOidcSession();
+    if (options?.redirect !== false && typeof window !== 'undefined' && logoutRedirectUrl) {
+        window.location.href = logoutRedirectUrl;
+    }
+    return logoutRedirectUrl;
 }
 
 /**

@@ -515,8 +515,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }, [user]);
 
     const signOut = useCallback(async () => {
+        let sloRedirectUrl: string | null = null;
         try {
-            await revokePlasticinOidcSession();
+            sloRedirectUrl = await revokePlasticinOidcSession({ redirect: false });
         } catch (e) {
             console.error('[Auth] Error signing out:', e);
         }
@@ -527,6 +528,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setActiveOrganizationState(null);
         setUser(null);
         setProfile(null);
+        if (typeof window !== 'undefined') {
+            window.location.href = sloRedirectUrl || '/';
+        }
     }, []);
 
     const dismissWelcome = useCallback(() => setShowWelcomeModal(false), []);

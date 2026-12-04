@@ -613,7 +613,10 @@ export function createMemcutAuthHandler(deps: AuthHandlerDeps = {}) {
       const mode = requestUrl.searchParams.get('mode') === 'signup' ? 'signup' : 'signin';
       const nextPath = sanitizeNextPath(requestUrl.searchParams.get('next'), '/journal');
       const rawPrompt = requestUrl.searchParams.get('prompt');
-      const prompt = rawPrompt === 'none' || rawPrompt === 'login' || rawPrompt === 'consent' ? rawPrompt : undefined;
+      const prompt =
+        rawPrompt === 'none' || rawPrompt === 'login' || rawPrompt === 'consent' || rawPrompt === 'select_account'
+          ? rawPrompt
+          : undefined;
       const emailHint = (
         requestUrl.searchParams.get('login_hint') ||
         requestUrl.searchParams.get('email') ||
@@ -861,18 +864,36 @@ export function createMemcutAuthHandler(deps: AuthHandlerDeps = {}) {
           })
         : null;
 
+      const checkSlo = requestUrl.searchParams.get('check_slo') === '1';
+
       if (verifiedClaims && accessCookie) {
-        const expSec = verifiedClaims.exp ?? Math.floor(nowMs / 1000) + 3500;
-        const expiresIn = Math.max(0, expSec - Math.floor(nowMs / 1000));
-        return Response.json(
-          {
-            authenticated: true,
-            accessToken: accessCookie,
-            expiresIn,
-            user: buildPublicUser(verifiedClaims),
-          },
-          { status: 200, headers }
-        );
+        let revokedBySlo = false;
+        if (checkSlo) {
+          try {
+            const infoRes = await fetchFn(PLASTICIN_USERINFO_URL, {
+              headers: { Authorization: `Bearer ${accessCookie}` },
+              cache: 'no-store',
+            });
+            if (infoRes.status === 401) {
+              revokedBySlo = true;
+            }
+          } catch {
+            // Keep locally verified token on transient network issue
+          }
+        }
+        if (!revokedBySlo) {
+          const expSec = verifiedClaims.exp ?? Math.floor(nowMs / 1000) + 3500;
+          const expiresIn = Math.max(0, expSec - Math.floor(nowMs / 1000));
+          return Response.json(
+            {
+              authenticated: true,
+              accessToken: accessCookie,
+              expiresIn,
+              user: buildPublicUser(verifiedClaims),
+            },
+            { status: 200, headers }
+          );
+        }
       }
 
       // Attempt atomic refresh from HttpOnly refresh cookie (or one-time legacy migration token)
@@ -1015,6 +1036,7 @@ export function createMemcutAuthHandler(deps: AuthHandlerDeps = {}) {
               client_id: CLIENT_ID,
               token: item.token,
               token_type_hint: item.hint,
+              global_logout: true,
             }),
           })
         )
@@ -1027,7 +1049,10 @@ export function createMemcutAuthHandler(deps: AuthHandlerDeps = {}) {
       appendClearCookieHeaders(headers, REFRESH_TOKEN_COOKIE, scope.cookieDomain, scope.isSecure);
       appendClearCookieHeaders(headers, OAUTH_FLOWS_COOKIE, scope.cookieDomain, scope.isSecure);
 
-      return Response.json({ success: true }, { status: 200, headers });
+      const postLogoutRedirect = `${scope.canonicalOrigin}/?logged_out=1`;
+      const logoutRedirectUrl = `${PLASTICIN_BASE_URL}/api/oauth/logout?client_id=${encodeURIComponent(CLIENT_ID)}&post_logout_redirect_uri=${encodeURIComponent(postLogoutRedirect)}`;
+
+      return Response.json({ success: true, logoutRedirectUrl }, { status: 200, headers });
     }
 
     return Response.json({ error: 'not_found' }, { status: 404 });
