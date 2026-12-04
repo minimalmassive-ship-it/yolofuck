@@ -275,9 +275,9 @@ describe('Memcut Unified Plasticin BFF Auth (/api/auth)', () => {
     assert.equal(crossSiteLogout.status, 403);
   });
 
-  it('rejects ID token missing nonce and refuses /api/auth/me?check_slo=1 after 401 userinfo + rejected refresh', async () => {
+  it('rejects missing ID token, ID token missing nonce, and refuses /api/auth/me?check_slo=1 after 401 userinfo + rejected refresh', async () => {
     const fixture = await generateEs256Fixture();
-    let mode: 'missing_nonce' | 'slo_revoked' = 'missing_nonce';
+    let mode: 'missing_nonce' | 'missing_id_token' | 'slo_revoked' = 'missing_nonce';
 
     const mockFetch: typeof fetch = async (input) => {
       const url = typeof input === 'string' ? input : input.toString();
@@ -285,7 +285,7 @@ describe('Memcut Unified Plasticin BFF Auth (/api/auth)', () => {
         return Response.json({ keys: [fixture.publicJwk] });
       }
       if (url === 'https://plasticin.com/api/oauth/token') {
-        if (mode === 'missing_nonce') {
+        if (mode === 'missing_nonce' || mode === 'missing_id_token') {
           const accessToken = await fixture.sign({
             iss: 'https://plasticin.com',
             sub: TEST_SUB,
@@ -295,6 +295,12 @@ describe('Memcut Unified Plasticin BFF Auth (/api/auth)', () => {
             iat: FIXED_NOW_SEC - 10,
             exp: FIXED_NOW_SEC + 3600,
           });
+          if (mode === 'missing_id_token') {
+            return Response.json({
+              access_token: accessToken,
+              refresh_token: 'plst_rt_memcut_rt_1234567890',
+            });
+          }
           const idTokenNoNonce = await fixture.sign({
             typ: 'id+jwt',
             iss: 'https://plasticin.com',
@@ -331,6 +337,19 @@ describe('Memcut Unified Plasticin BFF Auth (/api/auth)', () => {
     assert.equal(missingNonceCb.status, 400);
     const errHtml = await missingNonceCb.text();
     assert.match(errHtml, /nonce mismatch/i);
+
+    mode = 'missing_id_token';
+    const loginResp2 = await handler(new Request('https://memcut.com/api/auth/login'));
+    const state2 = new URL(loginResp2.headers.get('location')!).searchParams.get('state')!;
+    const flowCookieVal2 = extractCookieValue(loginResp2.headers.getSetCookie(), OAUTH_FLOWS_COOKIE)!;
+    const missingIdTokenCb = await handler(
+      new Request(`https://memcut.com/auth/callback?code=plst_cd_2&state=${encodeURIComponent(state2)}`, {
+        headers: { cookie: `${OAUTH_FLOWS_COOKIE}=${encodeURIComponent(flowCookieVal2)}` },
+      })
+    );
+    assert.equal(missingIdTokenCb.status, 400);
+    const missingIdHtml = await missingIdTokenCb.text();
+    assert.match(missingIdHtml, /Missing OIDC ID token/i);
 
     mode = 'slo_revoked';
     const validAccess = await fixture.sign({

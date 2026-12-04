@@ -774,21 +774,21 @@ export function createMemcutAuthHandler(deps: AuthHandlerDeps = {}) {
           throw new Error('Received invalid or non-ES256 access token from Plasticin ID.');
         }
 
-        let mergedClaims: VerifiedOidcClaims = accessClaims;
-        if (tokens.id_token) {
-          const idClaims = await verifyPlasticinEs256Jwt(tokens.id_token, {
-            allowIdToken: true,
-            expectedNonce: matchedSlot.n,
-            leewaySeconds: 10,
-            fetchFn,
-            nowMs,
-            env,
-          });
-          if (!idClaims || idClaims.sub !== accessClaims.sub) {
-            throw new Error('OIDC ID token subject or nonce mismatch.');
-          }
-          mergedClaims = { ...accessClaims, ...idClaims, sub: accessClaims.sub };
+        if (!tokens.id_token?.trim() || !matchedSlot.n) {
+          throw new Error('Missing OIDC ID token or nonce from Plasticin ID.');
         }
+        const idClaims = await verifyPlasticinEs256Jwt(tokens.id_token, {
+          allowIdToken: true,
+          expectedNonce: matchedSlot.n,
+          leewaySeconds: 10,
+          fetchFn,
+          nowMs,
+          env,
+        });
+        if (!idClaims || idClaims.sub !== accessClaims.sub) {
+          throw new Error('OIDC ID token subject or nonce mismatch.');
+        }
+        const mergedClaims: VerifiedOidcClaims = { ...accessClaims, ...idClaims, sub: accessClaims.sub };
 
         const publicUser = buildPublicUser(mergedClaims);
         const safeNext = sanitizeNextPath(matchedSlot.x, '/journal');
