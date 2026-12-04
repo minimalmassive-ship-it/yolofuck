@@ -30,6 +30,7 @@ const EXACT_ALLOWED_ORIGINS = new Set([
 
 export const OAUTH_FLOWS_COOKIE = 'plasticin_oauth_flows';
 export const ACCESS_TOKEN_COOKIE = 'memcut_plasticin_token';
+export const ID_TOKEN_COOKIE = 'memcut_plasticin_id_token';
 export const REFRESH_TOKEN_COOKIE = 'memcut_plasticin_refresh_token';
 
 const FLOW_TTL_MS = 300_000;
@@ -443,8 +444,10 @@ export async function verifyPlasticinEs256Jwt(
   if (typeof payload.nbf === 'number' && payload.nbf > nowSec + 60) return null;
   if (typeof payload.exp !== 'number' || payload.exp <= nowSec + leeway) return null;
 
-  if (options.expectedNonce && payload.nonce && !timingSafeEquals(payload.nonce, options.expectedNonce)) {
-    return null;
+  if (options.expectedNonce) {
+    if (typeof payload.nonce !== 'string' || !timingSafeEquals(payload.nonce, options.expectedNonce)) {
+      return null;
+    }
   }
 
   const sigValid = await verifyEs256Signature(
@@ -576,8 +579,12 @@ function renderCallbackHtml(params: {
 }
 
 function isSameOriginMutationAllowed(req: Request, requestUrl: URL, env: Record<string, string | undefined>): boolean {
-  const origin = req.headers.get('origin');
-  if (!origin) return true;
+  const fetchSite = (req.headers.get('sec-fetch-site') || '').trim().toLowerCase();
+  if (fetchSite === 'cross-site') return false;
+  const origin = (req.headers.get('origin') || '').trim();
+  if (!origin) {
+    return !fetchSite || fetchSite === 'same-origin' || fetchSite === 'same-site' || fetchSite === 'none';
+  }
   if (origin === requestUrl.origin || EXACT_ALLOWED_ORIGINS.has(origin)) return true;
   const previewHost = readEnv(env, 'VERCEL_URL')?.toLowerCase();
   if (previewHost && origin === `https://${previewHost}`) return true;
@@ -804,6 +811,18 @@ export function createMemcutAuthHandler(deps: AuthHandlerDeps = {}) {
             sameSite: 'Lax',
           })
         );
+        if (tokens.id_token && tokens.id_token.trim()) {
+          resp.headers.append(
+            'Set-Cookie',
+            formatCookie(ID_TOKEN_COOKIE, tokens.id_token.trim(), {
+              maxAge: ACCESS_COOKIE_MAX_AGE,
+              httpOnly: true,
+              secure: scope.isSecure,
+              domain: scope.cookieDomain,
+              sameSite: 'Lax',
+            })
+          );
+        }
         if (tokens.refresh_token && tokens.refresh_token.trim()) {
           resp.headers.append(
             'Set-Cookie',
@@ -865,9 +884,9 @@ export function createMemcutAuthHandler(deps: AuthHandlerDeps = {}) {
         : null;
 
       const checkSlo = requestUrl.searchParams.get('check_slo') === '1';
+      let revokedBySlo = false;
 
       if (verifiedClaims && accessCookie) {
-        let revokedBySlo = false;
         if (checkSlo) {
           try {
             const infoRes = await fetchFn(PLASTICIN_USERINFO_URL, {
@@ -876,6 +895,8 @@ export function createMemcutAuthHandler(deps: AuthHandlerDeps = {}) {
             });
             if (infoRes.status === 401) {
               revokedBySlo = true;
+              appendClearCookieHeaders(headers, ACCESS_TOKEN_COOKIE, scope.cookieDomain, scope.isSecure);
+              appendClearCookieHeaders(headers, ID_TOKEN_COOKIE, scope.cookieDomain, scope.isSecure);
             }
           } catch {
             // Keep locally verified token on transient network issue
@@ -913,6 +934,7 @@ export function createMemcutAuthHandler(deps: AuthHandlerDeps = {}) {
           if (refreshRes.ok) {
             const nextTokens = (await refreshRes.json()) as {
               access_token?: string;
+              id_token?: string;
               refresh_token?: string;
               expires_in?: number;
             };
@@ -935,6 +957,18 @@ export function createMemcutAuthHandler(deps: AuthHandlerDeps = {}) {
                     sameSite: 'Lax',
                   })
                 );
+                if (nextTokens.id_token && nextTokens.id_token.trim()) {
+                  headers.append(
+                    'Set-Cookie',
+                    formatCookie(ID_TOKEN_COOKIE, nextTokens.id_token.trim(), {
+                      maxAge: ACCESS_COOKIE_MAX_AGE,
+                      httpOnly: true,
+                      secure: scope.isSecure,
+                      domain: scope.cookieDomain,
+                      sameSite: 'Lax',
+                    })
+                  );
+                }
                 if (nextTokens.refresh_token && nextTokens.refresh_token.trim()) {
                   headers.append(
                     'Set-Cookie',
@@ -977,7 +1011,9 @@ export function createMemcutAuthHandler(deps: AuthHandlerDeps = {}) {
               }
             }
           } else if ((refreshRes.status === 400 || refreshRes.status === 401) && !isLegacyMigration) {
+            revokedBySlo = true;
             appendClearCookieHeaders(headers, ACCESS_TOKEN_COOKIE, scope.cookieDomain, scope.isSecure);
+            appendClearCookieHeaders(headers, ID_TOKEN_COOKIE, scope.cookieDomain, scope.isSecure);
             appendClearCookieHeaders(headers, REFRESH_TOKEN_COOKIE, scope.cookieDomain, scope.isSecure);
           }
         } catch {
@@ -985,16 +1021,17 @@ export function createMemcutAuthHandler(deps: AuthHandlerDeps = {}) {
         }
       }
 
-      // Final check inside final 60s window if refresh could not complete transiently
-      const shortWindowClaims = accessCookie
-        ? await verifyPlasticinEs256Jwt(accessCookie, {
-            allowIdToken: false,
-            leewaySeconds: 5,
-            fetchFn,
-            nowMs,
-            env,
-          })
-        : null;
+      // Final check inside final 60s window if refresh could not complete transiently (never after confirmed SLO revocation)
+      const shortWindowClaims =
+        !revokedBySlo && accessCookie
+          ? await verifyPlasticinEs256Jwt(accessCookie, {
+              allowIdToken: false,
+              leewaySeconds: 5,
+              fetchFn,
+              nowMs,
+              env,
+            })
+          : null;
       if (shortWindowClaims && accessCookie) {
         const expSec = shortWindowClaims.exp ?? Math.floor(nowMs / 1000) + 30;
         return Response.json(
@@ -1022,14 +1059,16 @@ export function createMemcutAuthHandler(deps: AuthHandlerDeps = {}) {
 
       const refreshCookie = cookies[REFRESH_TOKEN_COOKIE]?.trim();
       const accessCookie = cookies[ACCESS_TOKEN_COOKIE]?.trim();
+      const idTokenCookie = cookies[ID_TOKEN_COOKIE]?.trim();
       const revokeTargets = [
         { token: refreshCookie, hint: 'refresh_token' },
         { token: accessCookie, hint: 'access_token' },
       ].filter((item): item is { token: string; hint: string } => Boolean(item.token));
 
+      let sloToken = '';
       await Promise.allSettled(
-        revokeTargets.map((item) =>
-          fetchFn(`${PLASTICIN_BASE_URL}/api/oauth/revoke`, {
+        revokeTargets.map(async (item) => {
+          const res = await fetchFn(`${PLASTICIN_BASE_URL}/api/oauth/revoke`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -1038,19 +1077,35 @@ export function createMemcutAuthHandler(deps: AuthHandlerDeps = {}) {
               token_type_hint: item.hint,
               global_logout: true,
             }),
-          })
-        )
+          });
+          if (res.ok) {
+            const data = (await res.json().catch(() => null)) as { slo_token?: string } | null;
+            if (data?.slo_token && (!sloToken || item.hint === 'refresh_token')) {
+              sloToken = data.slo_token;
+            }
+          }
+        })
       );
 
       const headers = new Headers({
         'Cache-Control': 'no-store, max-age=0, must-revalidate',
       });
       appendClearCookieHeaders(headers, ACCESS_TOKEN_COOKIE, scope.cookieDomain, scope.isSecure);
+      appendClearCookieHeaders(headers, ID_TOKEN_COOKIE, scope.cookieDomain, scope.isSecure);
       appendClearCookieHeaders(headers, REFRESH_TOKEN_COOKIE, scope.cookieDomain, scope.isSecure);
       appendClearCookieHeaders(headers, OAUTH_FLOWS_COOKIE, scope.cookieDomain, scope.isSecure);
 
       const postLogoutRedirect = `${scope.canonicalOrigin}/?logged_out=1`;
-      const logoutRedirectUrl = `${PLASTICIN_BASE_URL}/api/oauth/logout?client_id=${encodeURIComponent(CLIENT_ID)}&post_logout_redirect_uri=${encodeURIComponent(postLogoutRedirect)}`;
+      const logoutUrl = new URL(`${PLASTICIN_BASE_URL}/api/oauth/logout`);
+      logoutUrl.searchParams.set('client_id', CLIENT_ID);
+      logoutUrl.searchParams.set('post_logout_redirect_uri', postLogoutRedirect);
+      if (sloToken) {
+        logoutUrl.searchParams.set('logout_token', sloToken);
+      }
+      if (idTokenCookie) {
+        logoutUrl.searchParams.set('id_token_hint', idTokenCookie);
+      }
+      const logoutRedirectUrl = logoutUrl.toString();
 
       return Response.json({ success: true, logoutRedirectUrl }, { status: 200, headers });
     }

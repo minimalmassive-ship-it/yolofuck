@@ -5,6 +5,7 @@ import {
 import assert from 'node:assert/strict';
 import {
   ACCESS_TOKEN_COOKIE,
+  ID_TOKEN_COOKIE,
   OAUTH_FLOWS_COOKIE,
   REFRESH_TOKEN_COOKIE,
   createMemcutAuthHandler,
@@ -260,5 +261,102 @@ describe('Memcut Unified Plasticin BFF Auth (/api/auth)', () => {
     assert.equal(revokedCount, 2);
     const cleared = logoutResp.headers.getSetCookie();
     assert.ok(cleared.some((c) => c.startsWith(`${REFRESH_TOKEN_COOKIE}=;`) && c.includes('Max-Age=0')));
+
+    // Cross-site logout POST must be rejected
+    const crossSiteLogout = await handler(
+      new Request('https://memcut.com/api/auth/logout', {
+        method: 'POST',
+        headers: {
+          'Sec-Fetch-Site': 'cross-site',
+          Origin: 'https://evil.example',
+        },
+      })
+    );
+    assert.equal(crossSiteLogout.status, 403);
+  });
+
+  it('rejects ID token missing nonce and refuses /api/auth/me?check_slo=1 after 401 userinfo + rejected refresh', async () => {
+    const fixture = await generateEs256Fixture();
+    let mode: 'missing_nonce' | 'slo_revoked' = 'missing_nonce';
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === 'https://plasticin.com/.well-known/jwks.json') {
+        return Response.json({ keys: [fixture.publicJwk] });
+      }
+      if (url === 'https://plasticin.com/api/oauth/token') {
+        if (mode === 'missing_nonce') {
+          const accessToken = await fixture.sign({
+            iss: 'https://plasticin.com',
+            sub: TEST_SUB,
+            aud: 'https://api.memcut.com',
+            azp: 'memcut-web',
+            email: 'founder@plasticin.com',
+            iat: FIXED_NOW_SEC - 10,
+            exp: FIXED_NOW_SEC + 3600,
+          });
+          const idTokenNoNonce = await fixture.sign({
+            typ: 'id+jwt',
+            iss: 'https://plasticin.com',
+            sub: TEST_SUB,
+            aud: 'memcut-web',
+            email: 'founder@plasticin.com',
+            iat: FIXED_NOW_SEC - 10,
+            exp: FIXED_NOW_SEC + 3600,
+          });
+          return Response.json({
+            access_token: accessToken,
+            id_token: idTokenNoNonce,
+            refresh_token: 'plst_rt_memcut_rt_1234567890',
+          });
+        }
+        return Response.json({ error: 'invalid_grant' }, { status: 400 });
+      }
+      if (url === 'https://plasticin.com/api/oauth/userinfo') {
+        return Response.json({ error: 'invalid_token' }, { status: 401 });
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    };
+
+    const handler = createMemcutAuthHandler({ fetchFn: mockFetch, nowMs: () => FIXED_NOW_MS });
+    const loginResp = await handler(new Request('https://memcut.com/api/auth/login'));
+    const state = new URL(loginResp.headers.get('location')!).searchParams.get('state')!;
+    const flowCookieVal = extractCookieValue(loginResp.headers.getSetCookie(), OAUTH_FLOWS_COOKIE)!;
+
+    const missingNonceCb = await handler(
+      new Request(`https://memcut.com/auth/callback?code=plst_cd_1&state=${encodeURIComponent(state)}`, {
+        headers: { cookie: `${OAUTH_FLOWS_COOKIE}=${encodeURIComponent(flowCookieVal)}` },
+      })
+    );
+    assert.equal(missingNonceCb.status, 400);
+    const errHtml = await missingNonceCb.text();
+    assert.match(errHtml, /nonce mismatch/i);
+
+    mode = 'slo_revoked';
+    const validAccess = await fixture.sign({
+      iss: 'https://plasticin.com',
+      sub: TEST_SUB,
+      aud: 'https://api.memcut.com',
+      azp: 'memcut-web',
+      sid: 'fam-revoked-1',
+      email: 'founder@plasticin.com',
+      iat: FIXED_NOW_SEC - 10,
+      exp: FIXED_NOW_SEC + 3600,
+    });
+    const sloResp = await handler(
+      new Request('https://memcut.com/api/auth/me?check_slo=1', {
+        headers: {
+          cookie: `${ACCESS_TOKEN_COOKIE}=${encodeURIComponent(validAccess)}; ${ID_TOKEN_COOKIE}=idtok; ${REFRESH_TOKEN_COOKIE}=plst_rt_revoked_123456`,
+        },
+      })
+    );
+    assert.equal(sloResp.status, 200);
+    const sloJson = (await sloResp.json()) as { authenticated: boolean; user: unknown };
+    assert.equal(sloJson.authenticated, false);
+    assert.equal(sloJson.user, null);
+    const sloSetCookies = sloResp.headers.getSetCookie();
+    assert.ok(sloSetCookies.some((c) => c.startsWith(`${ACCESS_TOKEN_COOKIE}=;`) && c.includes('Max-Age=0')));
+    assert.ok(sloSetCookies.some((c) => c.startsWith(`${ID_TOKEN_COOKIE}=;`) && c.includes('Max-Age=0')));
+    assert.ok(sloSetCookies.some((c) => c.startsWith(`${REFRESH_TOKEN_COOKIE}=;`) && c.includes('Max-Age=0')));
   });
 });
