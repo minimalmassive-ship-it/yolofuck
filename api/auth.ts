@@ -545,7 +545,9 @@ function renderCallbackHtml(params: {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Memcut — Connecting Workspace</title>
-  <meta http-equiv="refresh" content="1;url=${escapeHtmlAttr(params.targetUrl)}" />
+  <noscript>
+    <meta http-equiv="refresh" content="1;url=${escapeHtmlAttr(params.targetUrl)}" />
+  </noscript>
   <style>
     body { margin: 0; padding: 0; background: #12110F; color: #F5F5F4; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; overflow: hidden; user-select: none; }
     .spinner { width: 32px; height: 32px; border: 3px solid #33312C; border-top-color: #C8F931; border-radius: 50%; animation: spin 0.8s linear infinite; margin-bottom: 16px; }
