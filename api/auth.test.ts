@@ -5,6 +5,7 @@ import {
 import assert from 'node:assert/strict';
 import {
   ACCESS_TOKEN_COOKIE,
+  CALLBACK_ACK_COOKIE,
   ID_TOKEN_COOKIE,
   OAUTH_FLOWS_COOKIE,
   REFRESH_TOKEN_COOKIE,
@@ -377,5 +378,96 @@ describe('Memcut Unified Plasticin BFF Auth (/api/auth)', () => {
     assert.ok(sloSetCookies.some((c) => c.startsWith(`${ACCESS_TOKEN_COOKIE}=;`) && c.includes('Max-Age=0')));
     assert.ok(sloSetCookies.some((c) => c.startsWith(`${ID_TOKEN_COOKIE}=;`) && c.includes('Max-Age=0')));
     assert.ok(sloSetCookies.some((c) => c.startsWith(`${REFRESH_TOKEN_COOKIE}=;`) && c.includes('Max-Age=0')));
+    assert.ok(sloSetCookies.some((c) => c.startsWith(`${CALLBACK_ACK_COOKIE}=;`) && c.includes('Max-Age=0')));
+  });
+
+  it('deduplicates concurrent callback exchanges and recovers Back/Refresh replay via plst_cb_ack', async () => {
+    const fixture = await generateEs256Fixture();
+    let tokenExchangeCount = 0;
+    let nonceCapture = '';
+
+    const customFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === 'https://plasticin.com/.well-known/jwks.json') {
+        return Response.json({ keys: [fixture.publicJwk] });
+      }
+      if (url === 'https://plasticin.com/api/oauth/token') {
+        tokenExchangeCount += 1;
+        if (tokenExchangeCount > 1) {
+          return Response.json(
+            { error: 'invalid_grant', error_description: 'Authorization code has already been redeemed.' },
+            { status: 400 }
+          );
+        }
+        const body = JSON.parse(String(init?.body || '{}')) as { code?: string };
+        assert.equal(body.code, 'plst_cd_concurrent_1');
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        const accessToken = await fixture.sign({
+          iss: 'https://plasticin.com',
+          sub: TEST_SUB,
+          aud: 'https://api.memcut.com',
+          azp: 'memcut-web',
+          email: 'founder@plasticin.com',
+          preferred_username: 'founder',
+          iat: FIXED_NOW_SEC - 10,
+          exp: FIXED_NOW_SEC + 3600,
+        });
+        const idToken = await fixture.sign({
+          typ: 'id+jwt',
+          iss: 'https://plasticin.com',
+          sub: TEST_SUB,
+          aud: 'memcut-web',
+          nonce: nonceCapture,
+          email: 'founder@plasticin.com',
+          preferred_username: 'founder',
+          iat: FIXED_NOW_SEC - 10,
+          exp: FIXED_NOW_SEC + 3600,
+        });
+        return Response.json({
+          access_token: accessToken,
+          id_token: idToken,
+          refresh_token: 'plst_rt_memcut_concurrent_1',
+        });
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    };
+
+    const handler = createMemcutAuthHandler({ fetchFn: customFetch, nowMs: () => FIXED_NOW_MS });
+    const loginResp = await handler(new Request('https://memcut.com/api/auth/login?next=/journal'));
+    const authorizeUrl = new URL(loginResp.headers.get('location')!);
+    const state = authorizeUrl.searchParams.get('state')!;
+    nonceCapture = authorizeUrl.searchParams.get('nonce')!;
+    const flowCookieVal = extractCookieValue(loginResp.headers.getSetCookie(), OAUTH_FLOWS_COOKIE)!;
+
+    const cbUrl = `https://memcut.com/auth/callback?code=plst_cd_concurrent_1&state=${encodeURIComponent(state)}`;
+    const reqInit: RequestInit = {
+      headers: { cookie: `${OAUTH_FLOWS_COOKIE}=${encodeURIComponent(flowCookieVal)}` },
+    };
+
+    const [r1, r2] = await Promise.all([
+      handler(new Request(cbUrl, reqInit)),
+      handler(new Request(cbUrl, reqInit)),
+    ]);
+
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    assert.equal(tokenExchangeCount, 1);
+
+    const setCookies = r1.headers.getSetCookie();
+    const accessCookie = extractCookieValue(setCookies, ACCESS_TOKEN_COOKIE)!;
+    const cbAckCookie = extractCookieValue(setCookies, CALLBACK_ACK_COOKIE)!;
+    assert.ok(accessCookie);
+    assert.ok(cbAckCookie);
+
+    // Browser Back/Refresh replay when flow slot has already been consumed still succeeds if cb_ack + verified token present
+    const replayResp = await handler(
+      new Request(cbUrl, {
+        headers: {
+          cookie: `${ACCESS_TOKEN_COOKIE}=${encodeURIComponent(accessCookie)}; ${CALLBACK_ACK_COOKIE}=${encodeURIComponent(cbAckCookie)}`,
+        },
+      })
+    );
+    assert.equal(replayResp.status, 200);
+    assert.equal(tokenExchangeCount, 1);
   });
 });

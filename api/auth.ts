@@ -29,6 +29,7 @@ const EXACT_ALLOWED_ORIGINS = new Set([
 ]);
 
 export const OAUTH_FLOWS_COOKIE = 'plasticin_oauth_flows';
+export const CALLBACK_ACK_COOKIE = 'plst_cb_ack';
 export const ACCESS_TOKEN_COOKIE = 'memcut_plasticin_token';
 export const ID_TOKEN_COOKIE = 'memcut_plasticin_id_token';
 export const REFRESH_TOKEN_COOKIE = 'memcut_plasticin_refresh_token';
@@ -130,6 +131,11 @@ function generateRandomB64Url(byteLength: number): string {
 
 async function computePkceChallenge(verifier: string): Promise<string> {
   const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+  return base64UrlEncode(new Uint8Array(hash));
+}
+
+async function computeSha256B64Url(input: string): Promise<string> {
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
   return base64UrlEncode(new Uint8Array(hash));
 }
 
@@ -596,6 +602,18 @@ function isSameOriginMutationAllowed(req: Request, requestUrl: URL, env: Record<
 export function createMemcutAuthHandler(deps: AuthHandlerDeps = {}) {
   const fetchFn = deps.fetchFn ?? fetch;
   const nowMsFn = deps.nowMs ?? (() => Date.now());
+  const CALLBACK_DEDUP_TTL_MS = 12_000;
+  interface MemcutCallbackResult {
+    accessToken: string;
+    idToken: string;
+    refreshToken?: string;
+    publicUser: ReturnType<typeof buildPublicUser>;
+    targetUrl: string;
+  }
+  const callbackExchangeCache = new Map<
+    string,
+    { createdAt: number; promise: Promise<MemcutCallbackResult> }
+  >();
 
   return async function memcutAuthHandler(req: Request): Promise<Response> {
     const env = deps.env ?? getDefaultEnv();
@@ -724,6 +742,33 @@ export function createMemcutAuthHandler(deps: AuthHandlerDeps = {}) {
       }
 
       if (!code || !matchedSlot) {
+        if (code && returnedState) {
+          const presentedAck = cookies[CALLBACK_ACK_COOKIE]?.trim() || '';
+          const existingAccessToken = cookies[ACCESS_TOKEN_COOKIE]?.trim() || '';
+          if (presentedAck && existingAccessToken) {
+            const expectedAck = (await computeSha256B64Url(`${code}:${returnedState}`)).slice(0, 32);
+            if (timingSafeEquals(presentedAck, expectedAck)) {
+              const verifiedAckClaims = await verifyPlasticinEs256Jwt(existingAccessToken, {
+                allowIdToken: false,
+                leewaySeconds: 10,
+                fetchFn,
+                nowMs,
+                env,
+              });
+              if (verifiedAckClaims) {
+                const ackUser = buildPublicUser(verifiedAckClaims);
+                const ackTargetUrl = new URL('/journal', scope.canonicalOrigin).toString();
+                const ackResp = renderCallbackHtml({
+                  ok: true,
+                  targetUrl: ackTargetUrl,
+                  user: ackUser,
+                });
+                attachFlowUpdate(ackResp.headers);
+                return ackResp;
+              }
+            }
+          }
+        }
         const resp = renderCallbackHtml({
           ok: false,
           errorMessage: 'OAuth state verification failed or session expired. Please sign in again.',
@@ -733,79 +778,105 @@ export function createMemcutAuthHandler(deps: AuthHandlerDeps = {}) {
       }
 
       try {
-        const tokenRes = await fetchFn(`${PLASTICIN_BASE_URL}/api/oauth/token`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            grant_type: 'authorization_code',
-            client_id: CLIENT_ID,
-            code,
-            redirect_uri: matchedSlot.r,
-            code_verifier: matchedSlot.v,
-          }),
-          cache: 'no-store',
-        });
+        for (const [k, entry] of callbackExchangeCache.entries()) {
+          if (nowMs - entry.createdAt > CALLBACK_DEDUP_TTL_MS) {
+            callbackExchangeCache.delete(k);
+          }
+        }
+        const dedupKey = await computeSha256B64Url(`${code}:${matchedSlot.v}:${matchedSlot.n}`);
+        let exchangeEntry = callbackExchangeCache.get(dedupKey);
+        if (!exchangeEntry || nowMs - exchangeEntry.createdAt > CALLBACK_DEDUP_TTL_MS) {
+          const runExchange = (async (): Promise<MemcutCallbackResult> => {
+            const tokenRes = await fetchFn(`${PLASTICIN_BASE_URL}/api/oauth/token`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                grant_type: 'authorization_code',
+                client_id: CLIENT_ID,
+                code,
+                redirect_uri: matchedSlot.r,
+                code_verifier: matchedSlot.v,
+              }),
+              cache: 'no-store',
+            });
 
-        if (!tokenRes.ok) {
-          const errJson = (await tokenRes.json().catch(() => ({}))) as { error_description?: string };
-          const resp = renderCallbackHtml({
-            ok: false,
-            errorMessage: errJson.error_description || 'Failed to exchange authorization code with Plasticin ID.',
-          });
-          attachFlowUpdate(resp.headers);
-          return resp;
+            if (!tokenRes.ok) {
+              const errJson = (await tokenRes.json().catch(() => ({}))) as { error_description?: string };
+              throw new Error(
+                errJson.error_description || 'Failed to exchange authorization code with Plasticin ID.'
+              );
+            }
+
+            const tokens = (await tokenRes.json()) as {
+              access_token?: string;
+              id_token?: string;
+              refresh_token?: string;
+            };
+            if (!tokens.access_token) {
+              throw new Error('Missing access token from Plasticin ID.');
+            }
+
+            const accessClaims = await verifyPlasticinEs256Jwt(tokens.access_token, {
+              allowIdToken: false,
+              leewaySeconds: 10,
+              fetchFn,
+              nowMs,
+              env,
+            });
+            if (!accessClaims) {
+              throw new Error('Received invalid or non-ES256 access token from Plasticin ID.');
+            }
+
+            if (!tokens.id_token?.trim() || !matchedSlot.n) {
+              throw new Error('Missing OIDC ID token or nonce from Plasticin ID.');
+            }
+            const idClaims = await verifyPlasticinEs256Jwt(tokens.id_token, {
+              allowIdToken: true,
+              expectedNonce: matchedSlot.n,
+              leewaySeconds: 10,
+              fetchFn,
+              nowMs,
+              env,
+            });
+            if (!idClaims || idClaims.sub !== accessClaims.sub) {
+              throw new Error('OIDC ID token subject or nonce mismatch.');
+            }
+            const mergedClaims: VerifiedOidcClaims = { ...accessClaims, ...idClaims, sub: accessClaims.sub };
+            const publicUser = buildPublicUser(mergedClaims);
+            const safeNext = sanitizeNextPath(matchedSlot.x, '/journal');
+            const targetUrl = new URL(safeNext, scope.canonicalOrigin).toString();
+
+            return {
+              accessToken: tokens.access_token.trim(),
+              idToken: tokens.id_token.trim(),
+              refreshToken: tokens.refresh_token?.trim() || undefined,
+              publicUser,
+              targetUrl,
+            };
+          })();
+
+          exchangeEntry = { createdAt: nowMs, promise: runExchange };
+          callbackExchangeCache.set(dedupKey, exchangeEntry);
         }
 
-        const tokens = (await tokenRes.json()) as {
-          access_token?: string;
-          id_token?: string;
-          refresh_token?: string;
-        };
-        if (!tokens.access_token) {
-          throw new Error('Missing access token from Plasticin ID.');
+        let exchangeResult: MemcutCallbackResult;
+        try {
+          exchangeResult = await exchangeEntry.promise;
+        } catch (err) {
+          callbackExchangeCache.delete(dedupKey);
+          throw err;
         }
-
-        const accessClaims = await verifyPlasticinEs256Jwt(tokens.access_token, {
-          allowIdToken: false,
-          leewaySeconds: 10,
-          fetchFn,
-          nowMs,
-          env,
-        });
-        if (!accessClaims) {
-          throw new Error('Received invalid or non-ES256 access token from Plasticin ID.');
-        }
-
-        if (!tokens.id_token?.trim() || !matchedSlot.n) {
-          throw new Error('Missing OIDC ID token or nonce from Plasticin ID.');
-        }
-        const idClaims = await verifyPlasticinEs256Jwt(tokens.id_token, {
-          allowIdToken: true,
-          expectedNonce: matchedSlot.n,
-          leewaySeconds: 10,
-          fetchFn,
-          nowMs,
-          env,
-        });
-        if (!idClaims || idClaims.sub !== accessClaims.sub) {
-          throw new Error('OIDC ID token subject or nonce mismatch.');
-        }
-        const mergedClaims: VerifiedOidcClaims = { ...accessClaims, ...idClaims, sub: accessClaims.sub };
-
-        const publicUser = buildPublicUser(mergedClaims);
-        const safeNext = sanitizeNextPath(matchedSlot.x, '/journal');
-        const targetUrl = new URL(safeNext, scope.canonicalOrigin).toString();
 
         const resp = renderCallbackHtml({
           ok: true,
-          targetUrl,
-          user: publicUser,
+          targetUrl: exchangeResult.targetUrl,
+          user: exchangeResult.publicUser,
         });
         attachFlowUpdate(resp.headers);
 
         resp.headers.append(
           'Set-Cookie',
-          formatCookie(ACCESS_TOKEN_COOKIE, tokens.access_token.trim(), {
+          formatCookie(ACCESS_TOKEN_COOKIE, exchangeResult.accessToken, {
             maxAge: ACCESS_COOKIE_MAX_AGE,
             httpOnly: true,
             secure: scope.isSecure,
@@ -813,10 +884,10 @@ export function createMemcutAuthHandler(deps: AuthHandlerDeps = {}) {
             sameSite: 'Lax',
           })
         );
-        if (tokens.id_token && tokens.id_token.trim()) {
+        if (exchangeResult.idToken) {
           resp.headers.append(
             'Set-Cookie',
-            formatCookie(ID_TOKEN_COOKIE, tokens.id_token.trim(), {
+            formatCookie(ID_TOKEN_COOKIE, exchangeResult.idToken, {
               maxAge: ACCESS_COOKIE_MAX_AGE,
               httpOnly: true,
               secure: scope.isSecure,
@@ -825,10 +896,10 @@ export function createMemcutAuthHandler(deps: AuthHandlerDeps = {}) {
             })
           );
         }
-        if (tokens.refresh_token && tokens.refresh_token.trim()) {
+        if (exchangeResult.refreshToken) {
           resp.headers.append(
             'Set-Cookie',
-            formatCookie(REFRESH_TOKEN_COOKIE, tokens.refresh_token.trim(), {
+            formatCookie(REFRESH_TOKEN_COOKIE, exchangeResult.refreshToken, {
               maxAge: REFRESH_COOKIE_MAX_AGE,
               httpOnly: true,
               secure: scope.isSecure,
@@ -837,6 +908,17 @@ export function createMemcutAuthHandler(deps: AuthHandlerDeps = {}) {
             })
           );
         }
+        const cbAckValue = (await computeSha256B64Url(`${code}:${returnedState}`)).slice(0, 32);
+        resp.headers.append(
+          'Set-Cookie',
+          formatCookie(CALLBACK_ACK_COOKIE, cbAckValue, {
+            maxAge: 60,
+            httpOnly: true,
+            secure: scope.isSecure,
+            domain: scope.cookieDomain,
+            sameSite: 'Lax',
+          })
+        );
         return resp;
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Failed to complete Plasticin authorization.';
@@ -899,6 +981,7 @@ export function createMemcutAuthHandler(deps: AuthHandlerDeps = {}) {
               revokedBySlo = true;
               appendClearCookieHeaders(headers, ACCESS_TOKEN_COOKIE, scope.cookieDomain, scope.isSecure);
               appendClearCookieHeaders(headers, ID_TOKEN_COOKIE, scope.cookieDomain, scope.isSecure);
+              appendClearCookieHeaders(headers, CALLBACK_ACK_COOKIE, scope.cookieDomain, scope.isSecure);
             }
           } catch {
             // Keep locally verified token on transient network issue
@@ -1017,6 +1100,7 @@ export function createMemcutAuthHandler(deps: AuthHandlerDeps = {}) {
             appendClearCookieHeaders(headers, ACCESS_TOKEN_COOKIE, scope.cookieDomain, scope.isSecure);
             appendClearCookieHeaders(headers, ID_TOKEN_COOKIE, scope.cookieDomain, scope.isSecure);
             appendClearCookieHeaders(headers, REFRESH_TOKEN_COOKIE, scope.cookieDomain, scope.isSecure);
+            appendClearCookieHeaders(headers, CALLBACK_ACK_COOKIE, scope.cookieDomain, scope.isSecure);
           }
         } catch {
           // Transient error: fall back below if short-window access cookie still valid
@@ -1096,6 +1180,7 @@ export function createMemcutAuthHandler(deps: AuthHandlerDeps = {}) {
       appendClearCookieHeaders(headers, ID_TOKEN_COOKIE, scope.cookieDomain, scope.isSecure);
       appendClearCookieHeaders(headers, REFRESH_TOKEN_COOKIE, scope.cookieDomain, scope.isSecure);
       appendClearCookieHeaders(headers, OAUTH_FLOWS_COOKIE, scope.cookieDomain, scope.isSecure);
+      appendClearCookieHeaders(headers, CALLBACK_ACK_COOKIE, scope.cookieDomain, scope.isSecure);
 
       const postLogoutRedirect = `${scope.canonicalOrigin}/?logged_out=1`;
       const logoutUrl = new URL(`${PLASTICIN_BASE_URL}/api/oauth/logout`);

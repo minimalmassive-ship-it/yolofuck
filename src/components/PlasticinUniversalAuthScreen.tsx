@@ -1,7 +1,7 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
-import { initiatePlasticinSso } from '../lib/plasticinSso';
+import { initiatePlasticinSso, syncPlasticinSessionFromServer } from '../lib/plasticinSso';
 
 export interface PlasticinAppBranding {
     appName: string;
@@ -41,6 +41,15 @@ export const PlasticinUniversalAuthScreen: React.FC<PlasticinUniversalAuthScreen
 }) => {
     const { user } = useAuth();
     const startedRef = useRef(false);
+    const [handoffStalled, setHandoffStalled] = useState(false);
+
+    const launchPlasticinAuth = () => {
+        setHandoffStalled(false);
+        initiatePlasticinSso({
+            mode: initialMode === 'signup' ? 'signup' : 'signin',
+            email: initialIdentifier?.includes('@') ? initialIdentifier : undefined,
+        });
+    };
 
     useEffect(() => {
         if (isOpen && user) {
@@ -49,14 +58,54 @@ export const PlasticinUniversalAuthScreen: React.FC<PlasticinUniversalAuthScreen
         }
         if (!isOpen) {
             startedRef.current = false;
+            setHandoffStalled(false);
             return;
         }
-        if (startedRef.current) return;
-        startedRef.current = true;
-        initiatePlasticinSso({
-            mode: initialMode === 'signup' ? 'signup' : 'signin',
-            email: initialIdentifier?.includes('@') ? initialIdentifier : undefined,
-        });
+
+        let cancelled = false;
+        const stallTimer = setTimeout(() => {
+            if (!cancelled) {
+                setHandoffStalled(true);
+            }
+        }, 4000);
+
+        const handleResumeCheck = () => {
+            if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+                return;
+            }
+            syncPlasticinSessionFromServer(true)
+                .then((token) => {
+                    if (cancelled) return;
+                    if (token) {
+                        try {
+                            window.dispatchEvent(new Event('plasticin_oidc_session_changed'));
+                        } catch {}
+                        onClose();
+                    } else {
+                        setHandoffStalled(true);
+                    }
+                })
+                .catch(() => {
+                    if (!cancelled) setHandoffStalled(true);
+                });
+        };
+
+        window.addEventListener('focus', handleResumeCheck);
+        window.addEventListener('pageshow', handleResumeCheck);
+        document.addEventListener('visibilitychange', handleResumeCheck);
+
+        if (!startedRef.current) {
+            startedRef.current = true;
+            launchPlasticinAuth();
+        }
+
+        return () => {
+            cancelled = true;
+            clearTimeout(stallTimer);
+            window.removeEventListener('focus', handleResumeCheck);
+            window.removeEventListener('pageshow', handleResumeCheck);
+            document.removeEventListener('visibilitychange', handleResumeCheck);
+        };
     }, [isOpen, user, onClose, initialMode, initialIdentifier]);
 
     if (!isOpen || user) return null;
@@ -99,21 +148,41 @@ export const PlasticinUniversalAuthScreen: React.FC<PlasticinUniversalAuthScreen
                 <p style={{ fontSize: '12px', color: '#A8A29E', margin: '0 0 16px' }}>
                     Authentication is managed centrally via Plasticin ID.
                 </p>
-                <button
-                    type="button"
-                    onClick={onClose}
-                    style={{
-                        background: 'transparent',
-                        border: '1px solid #33312C',
-                        color: '#A8A29E',
-                        borderRadius: '8px',
-                        padding: '6px 12px',
-                        fontSize: '12px',
-                        cursor: 'pointer',
-                    }}
-                >
-                    Cancel
-                </button>
+                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px' }}>
+                    {handoffStalled && (
+                        <button
+                            type="button"
+                            onClick={launchPlasticinAuth}
+                            style={{
+                                background: '#C8F931',
+                                border: 'none',
+                                color: '#12110F',
+                                borderRadius: '8px',
+                                padding: '8px 14px',
+                                fontSize: '12px',
+                                fontWeight: 700,
+                                cursor: 'pointer',
+                            }}
+                        >
+                            Continue to Plasticin ID
+                        </button>
+                    )}
+                    <button
+                        type="button"
+                        onClick={onClose}
+                        style={{
+                            background: 'transparent',
+                            border: '1px solid #33312C',
+                            color: '#A8A29E',
+                            borderRadius: '8px',
+                            padding: '6px 12px',
+                            fontSize: '12px',
+                            cursor: 'pointer',
+                        }}
+                    >
+                        Cancel
+                    </button>
+                </div>
             </div>
         </div>
     );
